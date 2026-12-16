@@ -1,0 +1,4 @@
+[ Error  ] LocalFunctionCapturedWriteArgument.scala:21:5: an object is reachable through two different paths of this call's arguments -- the callee assumes they are distinct:
+[ Error  ]   `argument` and `a` both reach what `(j)` of the Array passed as `a` held initially
+               g(a(j))
+               ^^^^^^^

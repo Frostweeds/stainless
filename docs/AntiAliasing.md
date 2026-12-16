@@ -81,8 +81,11 @@ replacement happens in a callee.
   of that location must retain every value that can have the target type,
   including a common subclass of two traits. See `refineAsInstanceOf` and
   `frontends/benchmarks/imperative/valid/CastSharedLocation.scala`.
-- **Scope and liveness have different jobs.** When a guard goes out of
-  scope, the heap keeps the union of its alternatives. An indexed slot whose
+- **Scope and liveness have different jobs.** When a variable goes out of
+  scope, the heap keeps the conditions and guards on it: it still stands for
+  the one value it had. Only where one name stands for several values, at a
+  loop's back edge and for a callee's locals at a call, are they replaced by
+  the union of their alternatives. An indexed slot whose
   key goes out of scope can be dropped only when its contents have no surviving
   path outside the slots being dropped. A variable with no later source read
   can still be needed to name a collection used to refresh a live alias.
@@ -131,8 +134,8 @@ scope through the outer selection. [Nested array reads (#2056)](https://github.c
 - **An entered call follows the actual objects.** For a known non-recursive
   callee with a mutable rewritten result, `refineCall` maps the formal
   parameters to the caller's locations. It translates indices and surviving
-  conditions back to the caller, forgets guards that depend on callee locals
-  or unstable arguments, and relocates new allocations to the call site.
+  conditions back to the caller, forgets guards that depend on callee locals,
+  and relocates new allocations to the call site.
   The write back uses information from both sides of the call to refresh
   outside aliases of objects inside the argument. An object removed from the
   argument can keep its old copy if the call left its contents unchanged.
@@ -152,7 +155,7 @@ scope through the outer selection. [Nested array reads (#2056)](https://github.c
   mutable state in lambdas that may outlive the function. Reading an immutable
   `val` field of a captured object is safe across a refresh of that object.
   A non-recursive local function can mutate a captured object, in which case
-  `captureRefreshes` refreshes paths to it at the call site.
+  `resolveRefreshes` refreshes paths to it at the call site.
 
 ### 2.4 When a refresh is justified
 
@@ -167,18 +170,28 @@ or hidden collection element, the analysis can reject the mutation
 (`AmbiguousHolder.scala` and `LoopChainAlias.scala` in
 `frontends/benchmarks/extraction/invalid/`).
 
-The heap identifies collection slots by their index expressions. A rewrite
-that relies on two slots being different needs the expressions to evaluate
-to different keys. `updateAssertions` emits *distinct collection indices*
-verification conditions when the contents of another slot are reachable
-through a path that bypasses that slot, including through another slot of
-the same collection. A write of the same object under an alias path's
-condition preserves that alias even when the keys coincide. At a call that
-writes back effects, `argumentAssertions` emits the conditions when paths to
-mutable arguments start from the same variable and first diverge at a
-collection index. A refresh can
-also re-read other bound elements from a rebuilt collection so it observes
-the write when the indices are equal.
+The heap identifies collection slots by their index expressions. Two slots
+of one collection are the same cell when their indices are equal, so what
+the heap believes a slot holds is guarded by the atoms `k != m` that keep it
+apart from the other slots of its collection: a slot registered while others
+are known holds its original only if its index differs from theirs, and a
+write leaves the other slots their content only if their index differs from
+the written one. The heap leaving an expression assumes that every guard
+holds. `resolveUseObligations` decides which atoms the program must assert
+before the expression, and `AssignmentRewrite` emits each as a *distinct
+collection indices* verification condition. An atom is asserted when its
+two sides differ: the refreshes of the expression, or the pending results
+holding what it mutates, are not the same when the two indices are equal,
+or the arguments or mutable captures of a call share an object when the two
+indices are equal although they do not otherwise. The second part applies to
+the calls that `ensureDistinctArguments` checks; a top-level call that
+writes no argument asserts nothing for its arguments. A write of the same
+object under an alias path's condition preserves that alias even when the
+keys coincide, so it asserts nothing. An atom that names an index no longer
+in scope cannot be checked: when it would be asserted, the expression is
+rejected because its index or key is out of scope. A refresh can also
+re-read other bound elements from a rebuilt collection so it observes the
+write when the indices are equal.
 See `imperative/invalid/CallsEqualIndicesWrong.scala` for a failed index check.
 
 `updated` and `duplicate` can create a fresh collection while sharing mutable
@@ -476,8 +489,7 @@ cannot be computed).
    constructors, array literals, `ArrayUpdated` and `MutableMapUpdated`.
    Targets overlap if either may be a prefix of the other. For example,
    `Trout(c1, c1)` is rejected because the two fields would share `c1`.
-   See `ArgumentAliasing.scala`, `IllegalAliasing2.scala` and
-   `AliasedFreshExpr.scala`.
+   See `ArgumentAliasing.scala` and `AliasedFreshExpr.scala`.
 
 3. **Updating a field or array slot of mutable type with a
    non-fresh expression.**
@@ -598,8 +610,8 @@ cannot be computed).
 | How do heap joins and loops work? | `HeapApproximationAnalysis.scala`, `refineIf`, `refineWhile` and `collapseIterations` |
 | What can the heap forget? | `HeapApproximationPoint.scala`, `normalize` and `prune` |
 | What makes a call admissible? | `HeapApproximationAnalysis.scala`, `ensureDistinctArguments` and `ensureOpaque` |
-| How does a write reach aliases? | `AssignmentRewrite.scala`, `mutationRefreshes` and `writeBackRefreshes` |
-| When does the solver check collection indices? | `AssignmentRewrite.scala`, `updateAssertions` and `argumentAssertions` |
+| How does a write reach aliases? | `HeapApproximationAnalysis.scala`, `mutationRefreshes` and `writeBackRefreshes` |
+| When does the solver check collection indices? | `HeapApproximationAnalysis.scala`, `resolveUseObligations` and `obligationsAt` |
 | How does `AntiAliasing` compute targets and test freshness? | `EffectsAnalyzer.scala`, `getTargets` and `isExpressionFresh` |
 | How does `AntiAliasing` rewrite calls and updates? | `AntiAliasing.scala`, `mapApplication`, `updatedAliasingValDefs` and `updatedTarget` |
 | Where are the aliasing regressions? | `frontends/benchmarks/imperative/{valid,invalid}/` for verification outcomes and `frontends/benchmarks/extraction/invalid/` for extraction rejections |

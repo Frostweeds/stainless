@@ -93,21 +93,6 @@ trait HeapApproximationPoints extends HeapApproximations {
     )
   }
 
-  /** An element indexed by `variables`, which go out of scope, that the paths `holders` still reach. */
-  case class DanglingIndex(element: HeapElement, variables: Seq[Identifier], holders: Seq[HeapTargetDependency]) extends HeapError {
-    def facts: Seq[String] = {
-      val indexed = s"${element.asString} is indexed by ${variables.map(HeapVariable(_).asString).toSeq.distinct.sorted.mkString(" and ")}"
-
-      if (holders.isEmpty) {
-        return Seq(indexed)
-      }
-
-      val paths = holders.map(_.asString).distinct
-
-      Seq(indexed, s"${paths.toSeq.distinct.sorted.mkString(" and ")} still ${if (paths.size == 1) "reaches" else "reach"} it")
-    }
-  }
-
   /** The part of a heap that `root` reaches: the registered objects reached from it, and their references. */
   case class HeapObjectGraph(root: HeapObject, objects: Set[HeapObject], references: HeapReferences) {
     /** The slots of each value of the graph: its fields, tuple components or elements. */
@@ -229,8 +214,8 @@ trait HeapApproximationPoints extends HeapApproximations {
     /** What `source` holds once locations are followed. */
     private def contentsOf(source: HeapObject): Set[HeapObject] = source match {
       case value: HeapValue => OrderedSet(value)
-      case location: HeapLocation => dereference(ExactHeapReference(location), OrderedSet.empty).toSet
-      case holder => dereference(references(holder), OrderedSet.empty).toSet
+      case location: HeapLocation => references.dereference(ExactHeapReference(location)).toSet
+      case holder => references.dereference(references(holder)).toSet
     }
 
     /** The objects of this graph that `node` reaches, through references and slots, itself included. */
@@ -262,28 +247,7 @@ trait HeapApproximationPoints extends HeapApproximations {
     /** What `source` points to, directly or through locations. */
     private def resolveTargets(source: HeapObject): HeapTargetSet = source match {
       case value: HeapValue => HeapTargetSet.of(value)
-      case _ => dereference(references(source), OrderedSet.empty).toTargets
-    }
-
-    /** `reference` with every location replaced by what it points to, except the opaque locations. */
-    private def dereference(reference: HeapReference, visited: Set[HeapLocation]): HeapReference = reference match {
-      case ExactHeapReference(_: HeapOpaqueLocation) =>
-        reference
-
-      case ExactHeapReference(location: HeapLocation) if visited(location) =>
-        NoHeapReference
-
-      case ExactHeapReference(location: HeapLocation) =>
-        dereference(references(location), visited + location)
-
-      case AmbiguousHeapReference(targets) =>
-        targets.foldLeft(NoHeapReference: HeapReference)((result, target) => result.union(dereference(ExactHeapReference(target), visited)))
-
-      case ConditionalHeapReference(condition, thenn, elze) =>
-        HeapReference.conditional(condition, dereference(thenn, visited), dereference(elze, visited))
-
-      case _ =>
-        reference
+      case _ => references.dereference(references(source)).toTargets
     }
   }
 
@@ -347,6 +311,20 @@ trait HeapApproximationPoints extends HeapApproximations {
 
     /** Throws why `dependency` is ambiguous, if it is. */
     def ensureNotAmbiguous(dependency: HeapTargetDependency): Unit = ambiguityOf(dependency).foreach(error => throw error)
+
+    /** The paths to the values of `targets`, each under its own condition and one under which `targets` holds the value it ends at. */
+    def dependenciesOn(targets: HeapTargetSet): Seq[HeapTargetDependency] =
+      dependencies.toSeq.flatMap { dependency =>
+        dependency.target match {
+          case value: HeapValue =>
+            targets.conditionsOf(value).toSeq
+              .filterNot(dependency.condition.isDisjoint)
+              .map(condition => dependency.copy(condition = dependency.condition.and(condition)))
+
+          case _ =>
+            Seq.empty
+        }
+      }
 
     private def ambiguityOf(dependency: HeapTargetDependency): Option[AmbiguityError] = {
       val holders = HeapVariable(dependency.variable) +: dependency.slots
@@ -510,6 +488,9 @@ trait HeapApproximationPoints extends HeapApproximations {
         designations(thenn, target, isExact).map(HeapTargetCondition(Seq(choice -> true)).and(_)) ++
           designations(elze, target, isExact).map(HeapTargetCondition(Seq(choice -> false)).and(_))
 
+      case EqualityGuardedHeapReference(_, _, thenn, elze) =>
+        designations(thenn, target, isExact) ++ designations(elze, target, isExact)
+
       case _ =>
         OrderedSet.empty
     }
@@ -631,7 +612,7 @@ trait HeapApproximationPoints extends HeapApproximations {
     }
 
     /** Registers `slot`, unless it already is: its owner must be registered, and gets its element set for an element. */
-    def withSlot(slot: HeapSlot): HeapPointApproximation = {
+    private def withSlot(slot: HeapSlot): HeapPointApproximation = {
       val withParent = slot match {
         case element: HeapElement if contains(element.owner) => withElements(element.owner)
         case _ => this
@@ -719,32 +700,98 @@ trait HeapApproximationPoints extends HeapApproximations {
       copy(references = references.updated(source, reference))
     }
 
-    /** Registers the original locations `reference` points to that are not yet, each with the original of its slot, first seen at `site`;
-     * a slot of immutable type holds no object, and its original location points to nothing, as the location of an immutable value.
+    /** Registers the original locations `reference` points to that are not yet, each pointing to the original of its slot, first seen
+     * at `site`; a slot of immutable type holds no object, and its original location points to nothing.
+     *
+     * An element still holding its original, when it is registered, holds it only if its index differs from those of the other
+     * elements the heap knows, which may be the same element: otherwise it holds what that element holds now. Those elements must
+     * point only to registered locations. The original location itself holds the original only, as the guard is met through the
+     * element.
+     *
+     * {{{
+     *   o[m1] --> l1,  o[m2] --> l2,  first read of o[k]    ==>    o[k] --> {k != m1 ? {k != m2 ? @original(o[k]) : l2} : l1},
+     *                                                               @original(o[k]) --> original(o[k])
+     * }}}
      */
-    def withOriginal(site: ExpressionID, reference: HeapReference)(using symbols: Symbols): HeapPointApproximation =
+    def withOriginal(site: ExpressionID, reference: HeapReference)(using Symbols): HeapPointApproximation =
       reference.toSet.foldLeft(this) {
-        case (heap, location @ HeapOriginalLocation(slot)) if !heap.contains(location) && slot.tpe != Untyped && !symbols.isMutableType(slot.tpe) =>
+        case (heap, location @ HeapOriginalLocation(slot)) if !heap.contains(location) && slot.isImmutable =>
           heap.withObject(location)
 
         case (heap, location @ HeapOriginalLocation(slot)) if !heap.contains(location) =>
           val original = HeapOriginalValue(slot)(site)
+          val registered = heap.withObject(location).withObject(original).withReference(location, ExactHeapReference(original))
 
-          heap.withObject(location).withObject(original).withReference(location, ExactHeapReference(original))
+          slot match {
+            case element: HeapElement if heap.contains(element) && heap.references.get(element).isEmpty =>
+              val twins = heap.resolveTwins(element)
+
+              twins.foreach { twin =>
+                heap.references(twin).toSet
+                  .collectFirst { case target if !heap.contains(target) => target }
+                  .foreach(target => throw new IllegalStateException(s"$twin points to $target, which is not registered"))
+              }
+
+              val content = twins.foldRight(ExactHeapReference(location): HeapReference) { (twin, inner) =>
+                HeapReference.guarded(element.index, twin.index, inner, heap.references(twin))
+              }
+
+              registered.withReference(element, content)
+
+            case _ =>
+              registered
+          }
 
         case (heap, _) => heap
       }
 
+    /** Registers `slot`, unless it already is, with the original locations it points to, first seen at `site` (see `withSlot` and
+     * `withOriginal`).
+     */
+    def withRegisteredSlot(site: ExpressionID, slot: HeapSlot)(using Symbols): HeapPointApproximation = {
+      val slotted = withSlot(slot)
+
+      slotted.withOriginal(site, slotted.references(slot))
+    }
+
+    /** Makes `slot` point to `reference`, registering the originals it points to as first seen at `site`. Writing an element of mutable
+     * type, the other elements of its collection the heap knows, which may be the same element, keep what they held only if their index
+     * differs, and hold `reference` otherwise. An element of immutable type holds no object: its twins add `reference` to what they hold,
+     * unguarded.
+     *
+     * {{{
+     *   o[m] --> l,  writing o[k] := w    ==>    o[k] --> w,  o[m] --> {k != m ? l : w}
+     * }}}
+     */
+    def withSlotContent(site: ExpressionID, slot: HeapSlot, reference: HeapReference)(using Symbols): HeapPointApproximation = {
+      val registered = withSlot(slot)
+
+      slot match {
+        case element: HeapElement if !element.isImmutable =>
+          val twins = registered.resolveTwins(element)
+          val held = twins.foldLeft(this)((heap, twin) => heap.withRegisteredSlot(site, twin)).withOriginal(site, reference)
+          val written = held.withSlot(slot).withReference(slot, reference)
+
+          twins.foldLeft(written) { (heap, twin) =>
+            heap.withReference(twin, HeapReference.guarded(element.index, twin.index, heap.references(twin), reference))
+          }
+
+        case element: HeapElement =>
+          val written = registered.withOriginal(site, reference).withReference(slot, reference)
+
+          registered.resolveTwins(element).foldLeft(written)((heap, twin) => heap.withReference(twin, heap.references(twin).union(reference)))
+
+        case _ =>
+          registered.withOriginal(site, reference).withReference(slot, reference)
+      }
+    }
+
+    private def resolveTwins(element: HeapElement): Seq[HeapElement] =
+      resolveElements(element.owner).filter(_ != element)
+
     /** Registers the original locations that some reference points to, as joining heaps at `site` makes the defaults of one explicit. */
     private def withOriginalTargets(site: ExpressionID)(using Symbols): HeapPointApproximation =
       references.sources.foldLeft(this)((heap, source) => heap.withOriginal(site, heap.references(source)))
-
-    /** Makes an element of `head` point to `reference`. */
-    def withAssignElement(head: HeapCollection, index: Expr, reference: HeapReference): HeapPointApproximation = {
-      val slot = HeapElement(head, ElementAccessor(index))
-
-      withSlot(slot).withReference(slot, reference)
-    }
 
     /** Unregisters `heapObjects` and drops their references. */
     def withoutObject(heapObjects: Iterable[HeapObject]): HeapPointApproximation = {
@@ -801,7 +848,8 @@ trait HeapApproximationPoints extends HeapApproximations {
      * Any other object points to the intersection of what some of its targets hold (see `HeapObjectGraph.intersect`) instead of
      * them: those that are trees, so that what they share can be told slot by slot, and that nothing but the object reaches into.
      * Each choice of a conditional reference is normalized on its own: the targets the other choices still point to keep what they
-     * reach, and none of them is the one the intersection is built from, as building it rewrites that target.
+     * reach, and none of them is the one the intersection is built from, as building it rewrites that target. What a guard points to
+     * is left as is: a guard is never resolved.
      *
      * The intersection is built from the target created the fewest loop iterations back, which it keeps. Keeping an older one would
      * move it one more iteration back at each pass over a loop that contains the choice, as when a call in the loop may or may not
@@ -816,7 +864,7 @@ trait HeapApproximationPoints extends HeapApproximations {
           case elements: HeapElements if elements != collectionElements => elements
         }
 
-        def isForgettable(element: HeapElement): Boolean = {
+        def isDisposable(element: HeapElement): Boolean = {
           val below = heap.resolveObjectGraph(element)
 
           collectionAccessors(element.accessor) || (heap.isClosed(below) && !below.isOpaque)
@@ -824,7 +872,7 @@ trait HeapApproximationPoints extends HeapApproximations {
 
         val forgottenElements = collectionExternalElements
           .filter(elements => heap.references.parentsOf(elements).size == 1)
-          .filter(elements => heap.resolveElements(elements.owner).forall(isForgettable))
+          .filter(elements => heap.resolveElements(elements.owner).forall(isDisposable))
 
         if (forgottenElements.isEmpty) {
           return heap
@@ -942,52 +990,92 @@ trait HeapApproximationPoints extends HeapApproximations {
      * The variables that go out of scope are dead. Removing the dead objects once leaves none, as nothing a live object points to is
      * dead.
      *
-     * The elements whose index depends on a variable gone out of scope are dangling: each must be forgettable, what it holds being
-     * reached through it or the other dangling elements only (see `isClosed`), and all go together, with what only they kept alive.
+     * The elements whose index depends on a variable gone out of scope are dangling. Those that are forgettable together (see
+     * `isForgettable`) are removed, with what only they kept alive; the others stay, as their index still denotes the same element,
+     * and only a rewrite that must name it is rejected. The conditions and guards on a variable gone out of scope stay: the variable
+     * still stands for the one value it had, and one condition or atom may decide several references together (`l -> {c ? orig@r :
+     * orig@l}`, `r -> {c ? orig@l : orig@r}` keeps `l` and `r` disjoint). The refreshes and the assertions read both sides (see
+     * `HeapApproximationAnalysis.resolveRefreshes`).
      */
     def prune(scope: Int)(using Symbols): HeapPointApproximation = {
-      def withoutDead(heap: HeapPointApproximation): HeapPointApproximation =
-        heap.withoutObject(heap.deadObjects)
-
-      def isForgettable(heap: HeapPointApproximation, element: HeapElement, dangling: Set[HeapElement]): Boolean =
-        heap.isClosed(heap.resolveObjectGraph(element), dangling - element)
-
-      def danglingIndex(heap: HeapPointApproximation, element: HeapElement, outOfScope: Set[Identifier]): DanglingIndex = {
-        val variables = exprOps.variablesOf(element.index).map(_.id).filter(outOfScope).toSeq
-        val holders = try {
-          heap.resolveDependencyGraph(heap.resolveObjectGraph(element)).dependencies.filter(_.target == element).toSeq
-        } catch {
-          case _: HeapError => Seq.empty
-        }
-
-        DanglingIndex(element, variables, holders)
-      }
-
-      def withoutDangling(heap: HeapPointApproximation, outOfScope: Set[Identifier]): HeapPointApproximation = {
-        val dangling = heap.objects.keySet.collect { case element: HeapElement if element.hasDependencyOn(outOfScope) => element }
-
-        if (dangling.isEmpty) {
-          return heap
-        }
-
-        dangling.toSeq
-          .filter(element => !isForgettable(heap, element, dangling))
-          .map(element => danglingIndex(heap, element, outOfScope))
-          .sortBy(_.getMessage)
-          .headOption
-          .foreach(error => throw error)
-
-        withoutDead(heap.withoutObject(dangling))
-      }
-
       val scoped = withScope(scope)
       val outOfScope = scoped.deadObjects.collect { case HeapVariable(identifier) => identifier }
+      val alive = scoped.withoutObject(scoped.deadObjects)
 
-      withoutDangling(withoutDead(scoped), outOfScope)
+      if (outOfScope.isEmpty) {
+        return alive
+      }
+
+      @tailrec
+      def forgettable(candidates: Set[HeapElement]): Set[HeapElement] = {
+        val kept = candidates.filter(alive.isForgettable(_, candidates))
+
+        if (kept == candidates) {
+          return candidates
+        }
+
+        forgettable(kept)
+      }
+
+      val dangling = alive.objects.keySet.collect { case element: HeapElement if element.hasDependencyOn(outOfScope) => element }
+      val forgotten = forgettable(dangling)
+      val kept = alive.withoutObject(forgotten)
+
+      kept.withoutObject(kept.deadObjects)
+    }
+
+    /** Whether forgetting `element`, with the other elements of `dangling`, loses no sharing: in no consistent case (see
+     * `HeapReference.isConsistent`) does a live binding outside its collection reach an object that `element` reaches. The bindings are
+     * the variables, the pending results, and, from them, the slots of what they reach; an element of the same collection counts only
+     * where it is another element, its index differing from that of `element`, as otherwise both are one element. For the same reason,
+     * what `element` reaches is only judged where it is another element than those of its collection that stay. The atoms of the
+     * guards met on the way are conjoined.
+     */
+    private def isForgettable(element: HeapElement, dangling: Set[HeapElement]): Boolean = {
+      def designated(reference: HeapReference, atoms: Seq[(Expr, Expr, Boolean)]): Seq[(HeapObject, Seq[(Expr, Expr, Boolean)])] =
+        references.dereference(reference, atoms).cases.map((target, guards) => target -> (atoms ++ guards))
+
+      def heldBy(target: HeapObject, atoms: Seq[(Expr, Expr, Boolean)]): Seq[(HeapObject, Seq[(Expr, Expr, Boolean)])] = target match {
+        case value: HeapValue =>
+          val elements = (children(value) ++ references(value).toSet).collect { case elements: HeapElements => elements }
+          val slots = (children(value) ++ elements.flatMap(children)).toSeq.collect { case slot: HeapSlot if slot.parent != element.parent => slot }
+
+          slots.flatMap(slot => designated(references(slot), atoms))
+
+        case opaque: HeapOpaqueLocation =>
+          designated(references(opaque), atoms)
+
+        case _ =>
+          Seq.empty
+      }
+
+      @tailrec
+      def reach(pending: List[(HeapObject, Seq[(Expr, Expr, Boolean)])], reached: Seq[(HeapObject, Seq[(Expr, Expr, Boolean)])]): Seq[(HeapObject, Seq[(Expr, Expr, Boolean)])] = pending match {
+        case Nil =>
+          reached
+
+        case (target, atoms) :: rest if reached.exists { case (other, otherAtoms) => other == target && otherAtoms.forall(atoms.contains) } =>
+          reach(rest, reached)
+
+        case (target, atoms) :: rest =>
+          reach(heldBy(target, atoms).toList ++ rest, reached :+ (target -> atoms))
+      }
+
+      val roots = variables.toSeq.map(variable => references(variable) -> Seq.empty[(Expr, Expr, Boolean)]) ++
+        results.values.toSeq.map(location => (ExactHeapReference(location): HeapReference) -> Seq.empty[(Expr, Expr, Boolean)]) ++
+        resolveTwins(element).map(twin => references(twin) -> Seq((element.index, twin.index, true)))
+
+      val staying = resolveTwins(element).filterNot(dangling).map(twin => (element.index, twin.index, true))
+      val inner = reach(designated(references(element), staying).toList, Seq.empty)
+      val outer = reach(roots.toList.flatMap { case (reference, atoms) => designated(reference, atoms) }, Seq.empty)
+
+      !outer.exists { case (target, atoms) =>
+        inner.exists { case (held, heldAtoms) => held == target && HeapReference.isConsistent(atoms ++ heldAtoms) }
+      }
     }
 
     /** Replaces objects as given by `substitution`, merging those that become equal. */
-    def renamed(substitution: Map[HeapObject, HeapObject]): HeapPointApproximation = {
+    def renamed(substitution: PartialFunction[HeapObject, HeapObject]): HeapPointApproximation = {
       val newObjects = objects.foldLeft(OrderedMap.empty[HeapObject, HeapScopedObject]) { case (objects, (heapObject, scoped)) =>
         val key = heapObject.substitute(substitution)
 
@@ -1006,25 +1094,33 @@ trait HeapApproximationPoints extends HeapApproximations {
     def withRelocate(registry: ExpressionRegistry, heapObjects: Iterable[HeapObject]): HeapPointApproximation =
       renamed(heapObjects.map(heapObject => heapObject -> heapObject.relocate(registry)).toOrderedMap)
 
-    /** Translates indices and conditions through `substitution`, from a callee's parameters to the arguments of its call. */
-    def withSubstitution(substitution: Map[ValDef, Expr]): HeapPointApproximation = {
-      val parameters = substitution.keySet.map(_.id)
-      val indexed = objects.keySet.collect {
-        case slot: HeapElement if slot.hasDependencyOn(parameters) => slot
+    /** Translates indices, conditions and the atoms of guards through `substitution`, replacing each of its keys by its value: from a
+     * callee's parameters to the arguments of its call, from an index to another one it is equal to, or from a variable of a loop body
+     * to the one standing for its previous iterations. The index of an element is translated wherever the element appears, also as the
+     * slot of an original. Two elements whose indices become equal become one, holding what both held; a guard whose two indices
+     * become equal is resolved.
+     */
+    def withSubstitution(substitution: Map[Expr, Expr]): HeapPointApproximation = {
+      def reindexed: PartialFunction[HeapObject, HeapObject] = {
+        case HeapElement(owner, ElementAccessor(index)) if exprOps.exists(substitution.contains)(index) =>
+          owner.substitute(reindexed) match {
+            case reindexedOwner: HeapValue => HeapElement(reindexedOwner, ElementAccessor(exprOps.replace(substitution, index)))
+            case other => throw new IllegalArgumentException(s"Substitution maps owner $owner to non-value $other")
+          }
       }
 
-      val reindexed = indexed.foldLeft(this) { (heap, slot) =>
-        val reindexedSlot = HeapElement(slot.owner, ElementAccessor(exprOps.replaceFromSymbols(substitution, slot.index)))
-
-        heap.renamed(OrderedMap((slot: HeapObject) -> (reindexedSlot: HeapObject)))
-      }
-
-      reindexed.copy(references = reindexed.references.map(_.withSubstitution(substitution)))
+      copy(references = references.map(_.withSubstitution(substitution))).renamed(reindexed)
     }
 
-    /** Forgets the conditions that mention one of `identifiers`. */
+    /** Forgets the conditions that mention one of `identifiers` (see `HeapReference.withoutConditionOn`), keeping the targets of both
+     * sides.
+     */
     def withoutConditionOn(identifiers: Set[Identifier]): HeapPointApproximation =
       copy(references = references.map(_.withoutConditionOn(identifiers)))
+
+    /** Forgets the guards that mention one of `identifiers` (see `HeapReference.withoutGuardOn`), keeping the targets of both sides. */
+    def withoutGuardOn(identifiers: Set[Identifier]): HeapPointApproximation =
+      copy(references = references.map(_.withoutGuardOn(identifiers)))
 
     /** The values and the locations of expressions that did not exist in `before`. */
     def created(before: HeapPointApproximation): Set[HeapObject] =
@@ -1032,6 +1128,25 @@ trait HeapApproximationPoints extends HeapApproximations {
         case value @ (_: HeapInstance | _: HeapTuple | _: HeapCollection) if !before.contains(value) => value
         case location: HeapValueLocation if !before.contains(location) => location
       }
+
+    /** The elements of mutable type that hold something else than in `before`, whatever the guards, apart from those that only
+     * registered their original.
+     */
+    def resolveReplacedElements(before: HeapPointApproximation)(using Symbols): Seq[HeapElement] = {
+      def holdsOriginal(element: HeapElement): Boolean =
+        resolveValues(element).forall {
+          case original: HeapOriginalValue => original.slot == element
+          case _ => false
+        }
+
+      def isReplaced(element: HeapElement): Boolean =
+        before.references(element).withDistinctIndices != references(element).withDistinctIndices
+
+      objects.keySet.toSeq.collect {
+        case element: HeapElement if !element.isImmutable && isReplaced(element) && !holdsOriginal(element) =>
+          element
+      }
+    }
 
     /** Imports the slots `other` assigned, the locations it created and the originals it registered. */
     def withOverride(other: HeapPointApproximation): HeapPointApproximation = {
@@ -1047,7 +1162,37 @@ trait HeapApproximationPoints extends HeapApproximations {
     }
 
     /** The union of both heaps, joined at `expr`: objects, references and results. */
-    def merge(expr: Expr, other: HeapPointApproximation)(using Symbols): HeapPointApproximation = {
+    def merge(expr: Expr, other: HeapPointApproximation)(using Symbols): HeapPointApproximation =
+      join(expr, other, OrderedSet.empty)(_.union(_))
+
+    /** Registers the elements `other` knows and this heap does not, of the collections it knows, with their originals first seen at
+     * `site` (see `withOriginal`), then adopts the references `other` has for the other objects this heap does not know.
+     */
+    private def withForeignReferences(site: ExpressionID, other: HeapPointApproximation)(using Symbols): HeapPointApproximation = {
+      val registered = other.objects.keySet.foldLeft(this) {
+        case (heap, element: HeapElement) if heap.contains(element.owner) && !heap.contains(element) =>
+          heap.withRegisteredSlot(site, element)
+
+        case (heap, _) => heap
+      }
+
+      val adopted = other.references.sources.foldLeft(registered.references) {
+        case (result, slot: HeapSlot) if !registered.contains(slot.owner) && result.get(slot).isEmpty => result.updated(slot, other.references(slot))
+        case (result, value: HeapValue) if !registered.contains(value) => result.updated(value, other.references(value))
+        case (result, location: HeapOriginalLocation) if !registered.contains(location) => result.updated(location, other.references(location))
+        case (result, _) => result
+      }
+
+      registered.copy(references = adopted)
+    }
+
+    /** Joins at `expr` the heaps of the two branches of an `if` on `condition`: registries and results are merged, references that
+     * differ become conditional on `condition`.
+     */
+    def mergeWithCondition(expr: Expr, condition: Expr, elze: HeapPointApproximation)(using Symbols): HeapPointApproximation =
+      join(expr, elze, exprOps.variablesOf(condition))(_.conditional(condition, _))
+
+    private def join(expr: Expr, other: HeapPointApproximation, variables: Set[Variable])(combine: (HeapReferences, HeapReferences) => HeapReferences)(using Symbols): HeapPointApproximation = {
       if (isEmpty) {
         return other
       }
@@ -1056,75 +1201,34 @@ trait HeapApproximationPoints extends HeapApproximations {
         return this
       }
 
-      val merged = copy(
-        objects = other.objects ++ objects,
-        references = withForeignReferences(other).references.union(other.withForeignReferences(this).references),
+      val site = ExpressionID(expr)
+      val joined = withForeignReferences(site, other)
+      val otherJoined = other.withForeignReferences(site, this)
+
+      val registered = variables.foldLeft(copy(objects = otherJoined.objects ++ joined.objects))((heap, variable) => heap.withObject(HeapVariable(variable.id)))
+      val merged = registered.copy(
+        references = combine(joined.references, otherJoined.references),
         results = results ++ other.results
       )
 
-      merged.withOriginalTargets(ExpressionID(expr))
+      merged.withOriginalTargets(site)
     }
 
-    /** Adopts the references `other` has for objects this heap does not know. */
-    private def withForeignReferences(other: HeapPointApproximation): HeapPointApproximation = {
-      val adopted = other.references.sources.foldLeft(references) {
-        case (result, slot: HeapSlot) if !contains(slot.owner) && result.get(slot).isEmpty => result.updated(slot, other.references(slot))
-        case (result, value: HeapValue) if !contains(value) => result.updated(value, other.references(value))
-        case (result, location: HeapOriginalLocation) if !contains(location) => result.updated(location, other.references(location))
-        case (result, _) => result
-      }
+    /** `reference` with every location replaced by what it points to, except the opaque locations (see `HeapReferences.dereference`). */
+    def dereference(reference: HeapReference): HeapReference =
+      references.dereference(reference)
 
-      copy(references = adopted)
-    }
+    /** The heap with each guard whose atom is in `atoms`, which the program asserted, replaced by its `thenn`. */
+    def withDischarged(atoms: Set[(Expr, Expr)]): HeapPointApproximation =
+      copy(references = references.map(_.withDischarged(atoms)))
 
-    /** Joins at `expr` the heaps of the two branches of an `if` on `condition`: registries and results are merged, references that
-     * differ become conditional on `condition`.
-     */
-    def mergeWithCondition(expr: Expr, condition: Expr, elze: HeapPointApproximation)(using Symbols): HeapPointApproximation = {
-      if (isEmpty) {
-        return elze
-      }
+    /** The atoms of the guards of all references, as their two indices. */
+    def atoms: Set[(Expr, Expr)] =
+      references.sources.toSeq.flatMap(source => references(source).atoms).toOrderedSet
 
-      if (elze.isEmpty) {
-        return this
-      }
-
-      val registeredHeap = exprOps
-        .variablesOf(condition)
-        .foldLeft(copy(objects = elze.objects ++ objects))((heap, variable) => heap.withObject(HeapVariable(variable.id)))
-
-      val merged = registeredHeap.copy(
-        references = withForeignReferences(elze).references.conditional(condition, elze.withForeignReferences(this).references),
-        results = results ++ elze.results
-      )
-
-      merged.withOriginalTargets(ExpressionID(expr))
-    }
-
-    /** `reference` with every location replaced by what it points to, except the opaque locations. */
-    def dereference(reference: HeapReference): HeapReference = {
-      def dereferenceFrom(reference: HeapReference, visited: Set[HeapLocation]): HeapReference = reference match {
-        case ExactHeapReference(_: HeapOpaqueLocation) =>
-          reference
-
-        case ExactHeapReference(location: HeapLocation) if visited(location) =>
-          NoHeapReference
-
-        case ExactHeapReference(location: HeapLocation) =>
-          dereferenceFrom(references(location), visited + location)
-
-        case AmbiguousHeapReference(targets) =>
-          targets.foldLeft(NoHeapReference: HeapReference)((result, target) => result.union(dereferenceFrom(ExactHeapReference(target), visited)))
-
-        case ConditionalHeapReference(condition, thenn, elze) =>
-          HeapReference.conditional(condition, dereferenceFrom(thenn, visited), dereferenceFrom(elze, visited))
-
-        case _ =>
-          reference
-      }
-
-      dereferenceFrom(reference, OrderedSet.empty)
-    }
+    /** The heap with every guard replaced by its `thenn`, as where the indices of all guards differ. */
+    def withDistinctIndices: HeapPointApproximation =
+      withDischarged(atoms)
 
     /** The part of this heap that `root` reaches: the registered objects reached from it through references and slots, and their references. */
     def resolveObjectGraph(root: HeapObject): HeapObjectGraph = {
@@ -1147,17 +1251,23 @@ trait HeapApproximationPoints extends HeapApproximations {
     def resolveDependencyGraph(graph: HeapObjectGraph): HeapObjectDependencyGraph =
       new HeapObjectDependencyGraph(this, graph)
 
+    /** The paths from the variables to what `source` points to and to each value inside it, under the conditions both hold. Throws as
+     * `HeapObjectDependencyGraph.dependencies` does.
+     */
+    private def resolvePathsTo(source: HeapObject): Seq[HeapTargetDependency] = {
+      val graph = resolveObjectGraph(source)
+
+      resolveDependencyGraph(graph).dependenciesOn(graph.targets)
+    }
+
     /** Whether every variable path reaching what `source` points to goes through `source`, none of it being hidden behind an opaque location. */
     def isFresh(source: HeapObject): Boolean = {
-      val graph = resolveObjectGraph(source)
-      val targets: Set[HeapObject] = graph.targets.values.toOrderedSet
-
-      if (graph.isOpaque) {
+      if (resolveObjectGraph(source).isOpaque) {
         return false
       }
 
       try {
-        resolveDependencyGraph(graph).dependencies.filter(dependency => targets(dependency.target)).forall(_.isReachable(source))
+        resolvePathsTo(source).forall(_.isReachable(source))
       } catch {
         case _: HeapError => false
       }

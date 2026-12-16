@@ -1,4 +1,4 @@
-object IllegalAliasing2 {
+object CallAliasedElementsNoWrite {
 
   case class A(var x: Int)
   def f(a1: A, a2: A): Unit = {
@@ -9,7 +9,7 @@ object IllegalAliasing2 {
   def g(a: Array[A]) = {
     require(a.length > 0)
 
-    f(a(0), a(zero)) // Illegal passing of aliased parameters
+    f(a(0), a(zero))
   }
 
 }

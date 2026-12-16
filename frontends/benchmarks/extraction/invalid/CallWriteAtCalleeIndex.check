@@ -1,0 +1,5 @@
+[ Error  ] CallWriteAtCalleeIndex.scala:16:5: this mutation may or may not affect another live alias, so AssignmentRewrite cannot refresh it definitely:
+[ Error  ]   `a(1)` may denote the Box built by `Box(n)` at 9:14, in the call `putNext(a, i, 5)` at 15:5 or what `(1)` of the Array passed as `a` held initially
+[ Error  ]   so whether `a(1)` holds what `(1)` of the Array passed as `a` held initially cannot be told
+               v.value = 7
+               ^^^^^^^^^^^

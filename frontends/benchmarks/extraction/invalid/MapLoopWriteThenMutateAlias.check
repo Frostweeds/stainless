@@ -1,0 +1,5 @@
+[ Error  ] MapLoopWriteThenMutateAlias.scala:16:5: this mutation may or may not affect another live alias, so AssignmentRewrite cannot refresh it definitely:
+[ Error  ]   `m(0)` may denote the Box built by `Box(1)` at 12:14, 1 loop iteration back or what `(0)` of the MutableMap passed as `m` held initially
+[ Error  ]   so whether `m(0)` holds what `(0)` of the MutableMap passed as `m` held initially cannot be told
+               x.value = 5
+               ^^^^^^^^^^^

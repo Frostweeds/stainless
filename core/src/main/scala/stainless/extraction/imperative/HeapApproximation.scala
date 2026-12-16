@@ -13,6 +13,9 @@ trait HeapApproximations extends CallResults { self: HeapApproximationPoints =>
   val s: Trees
   import s._
 
+  private def mentions(expr: Expr, identifiers: Set[Identifier]): Boolean =
+    exprOps.variablesOf(expr).exists(variable => identifiers(variable.id))
+
   /** Identifies one expression instance, by reference rather than by structure, within a call context. */
   final class ExpressionID(val registry: ExpressionRegistry, val expr: Expr) {
     /** Two ids are equal when they refer to the same expression instance in the same registry. */
@@ -80,7 +83,6 @@ trait HeapApproximations extends CallResults { self: HeapApproximationPoints =>
     def apply(context: ExpressionID): ExpressionRegistry = root.withContext(context)
   }
 
-  /** A node of the heap: a variable, a value, one of its slots, an element set or a location. */
   /** Caches the structural hash of an immutable case class, which holds types and expressions that are costly to hash again.
    * The heap analysis keys its maps and sets by these objects.
    */
@@ -93,6 +95,7 @@ trait HeapApproximations extends CallResults { self: HeapApproximationPoints =>
     }
   }
 
+  /** A node of the heap: a variable, a value, one of its slots, an element set or a location. */
   sealed abstract class HeapObject extends CachedHash {
     /** Whether this object is an opaque location. */
     def isOpaque: Boolean = this.isInstanceOf[HeapOpaqueLocation]
@@ -240,6 +243,9 @@ trait HeapApproximations extends CallResults { self: HeapApproximationPoints =>
     /** The type of what this slot may hold, as declared by the type of its owner; untyped when the owner's type does not tell. */
     def tpe(using Symbols): Type
 
+    /** Whether this slot is of immutable type, so that it holds no object; an untyped slot counts as mutable. */
+    def isImmutable(using symbols: Symbols): Boolean = !symbols.isMutableType(tpe)
+
     /** What this slot is in its owner: a field, a component or an element. */
     def kind: String = this match {
       case _: HeapInstanceField => "field"
@@ -342,7 +348,7 @@ trait HeapApproximations extends CallResults { self: HeapApproximationPoints =>
     def index: Expr = accessor.index
 
     /** Whether the index of this element mentions one of `identifiers`. */
-    def hasDependencyOn(identifiers: Set[Identifier]): Boolean = exprOps.variablesOf(index).exists(variable => identifiers(variable.id))
+    def hasDependencyOn(identifiers: Set[Identifier]): Boolean = mentions(index, identifiers)
   }
 
   /** Where an object is held: it stands for exactly one object, possibly unknown among what it points to, except an opaque location.
@@ -378,44 +384,76 @@ trait HeapApproximations extends CallResults { self: HeapApproximationPoints =>
   /** An object registered in the heap, with the scope it was declared in. */
   case class HeapScopedObject(scope: Int, value: HeapObject)
 
-  /** What an object points to: nothing, one object, one of several objects, or a choice depending on a condition. */
+  /** What an object points to: nothing, one object, one of several objects, a choice depending on a condition, or a choice depending
+   * on whether the indices of two elements of a collection differ.
+   */
   sealed abstract class HeapReference extends CachedHash {
     /** Points to the targets of both references. */
     def union(other: HeapReference): HeapReference
 
-    /** Replaces each target by the one `f` gives for it, keeping the conditions. */
+    /** Replaces each target by the one `f` gives for it, keeping the conditions and the guards. */
     def map(f: HeapObject => HeapObject): HeapReference =
       flatMap(target => ExactHeapReference(f(target)))
 
-    /** Replaces each target by the reference `f` gives for it, keeping the conditions. */
-    def flatMap(f: HeapObject => HeapReference): HeapReference = this match {
-      case ConditionalHeapReference(condition, thenn, elze) => HeapReference.conditional(condition, thenn.flatMap(f), elze.flatMap(f))
-      case other => HeapReference.union(other.toSet.map(f))
+    /** Replaces each target by the reference `f` gives for it, keeping the conditions and the guards. */
+    def flatMap(f: HeapObject => HeapReference): HeapReference =
+      fold(other => HeapReference.union(other.toSet.map(f)))(HeapReference.conditional, HeapReference.guarded)
+
+    /** Forgets the conditions that mention one of `identifiers`, keeping the targets of both sides; guards stay, their atoms unknown
+     * if they mention one of `identifiers` (see `withoutGuardOn` to forget them too).
+     */
+    def withoutConditionOn(identifiers: Set[Identifier]): HeapReference =
+      fold(identity)(
+        (condition, thenn, elze) => if (mentions(condition, identifiers)) thenn.union(elze) else HeapReference.conditional(condition, thenn, elze),
+        HeapReference.guarded
+      )
+
+    /** Forgets the guards whose atom mentions one of `identifiers`, keeping the targets of both sides; conditions stay. */
+    def withoutGuardOn(identifiers: Set[Identifier]): HeapReference =
+      fold(identity)(
+        HeapReference.conditional,
+        (left, right, thenn, elze) =>
+          if (mentions(left, identifiers) || mentions(right, identifiers)) thenn.union(elze) else HeapReference.guarded(left, right, thenn, elze)
+      )
+
+    /** Replaces the variables of `substitution` in every condition and every atom, resolving the guards it decides. */
+    def withSubstitution(substitution: Map[Expr, Expr]): HeapReference =
+      fold(identity)(
+        (condition, thenn, elze) => HeapReference.conditional(exprOps.replace(substitution, condition), thenn, elze),
+        (left, right, thenn, elze) => HeapReference.guarded(exprOps.replace(substitution, left), exprOps.replace(substitution, right), thenn, elze)
+      )
+
+    /** The atoms of the guards of this reference, as their two indices, not of those of the locations it points to. */
+    def atoms: Set[(Expr, Expr)] =
+      fold(_ => OrderedSet.empty[(Expr, Expr)])((_, thenn, elze) => thenn ++ elze, (left, right, thenn, elze) => OrderedSet(left -> right) ++ thenn ++ elze)
+
+    /** The targets of this reference, each with the atoms of the guards on the way to it, two indices and whether they differ: one
+     * case of the guards per target, whatever the conditions.
+     */
+    def cases: Seq[(HeapObject, Seq[(Expr, Expr, Boolean)])] = this match {
+      case ConditionalHeapReference(_, thenn, elze) =>
+        thenn.cases ++ elze.cases
+
+      case EqualityGuardedHeapReference(left, right, thenn, elze) =>
+        thenn.cases.map((target, atoms) => target -> ((left, right, true) +: atoms)) ++
+          elze.cases.map((target, atoms) => target -> ((left, right, false) +: atoms))
+
+      case other =>
+        other.toSet.toSeq.map(_ -> Seq.empty)
     }
 
-    /** Forgets the conditions that mention one of `identifiers`, keeping the targets of both branches. */
-    def withoutConditionOn(identifiers: Set[Identifier]): HeapReference = this match {
-      case ConditionalHeapReference(condition, thenn, elze) if exprOps.variablesOf(condition).exists(variable => identifiers(variable.id)) =>
-        thenn.withoutConditionOn(identifiers).union(elze.withoutConditionOn(identifiers))
+    /** This reference with each guard whose atom is in `atoms`, which the program asserted, replaced by its `thenn`. */
+    def withDischarged(atoms: Set[(Expr, Expr)]): HeapReference =
+      fold(identity)(HeapReference.conditional, (left, right, thenn, elze) => if (atoms(left -> right)) thenn else HeapReference.guarded(left, right, thenn, elze))
 
-      case ConditionalHeapReference(condition, thenn, elze) =>
-        HeapReference.conditional(condition, thenn.withoutConditionOn(identifiers), elze.withoutConditionOn(identifiers))
+    /** This reference with every guard replaced by its `thenn`, as where the indices of all guards differ. */
+    def withDistinctIndices: HeapReference =
+      withDischarged(atoms)
 
-      case other => other
-    }
-
-    /** Replaces the variables of `substitution` in every condition. */
-    def withSubstitution(substitution: Map[ValDef, Expr]): HeapReference = this match {
-      case ConditionalHeapReference(condition, thenn, elze) =>
-        HeapReference.conditional(exprOps.replaceFromSymbols(substitution, condition), thenn.withSubstitution(substitution), elze.withSubstitution(substitution))
-
-      case other => other
-    }
-
-    /** All the targets, whatever the conditions. */
+    /** All the targets, whatever the conditions and the guards. */
     def toSet: Set[HeapObject]
 
-    /** The values this reference points to, each with the conditions under which it does. */
+    /** The values this reference points to, each with the conditions under which it does; both sides of a guard count. */
     def toTargets: HeapTargetSet = this match {
       case ConditionalHeapReference(condition, thenn, elze) =>
         val thenTargets = thenn.toTargets.restrict(OrderedSet(HeapTargetCondition(Seq(condition -> true))))
@@ -423,20 +461,30 @@ trait HeapApproximations extends CallResults { self: HeapApproximationPoints =>
 
         HeapTargetSet.from(thenTargets.targets ++ elzeTargets.targets)
 
+      case EqualityGuardedHeapReference(_, _, thenn, elze) =>
+        HeapTargetSet.from(thenn.toTargets.targets ++ elze.toTargets.targets)
+
       case other =>
         HeapTargetSet.from(other.toSet.collect { case value: HeapValue => HeapTarget(OrderedSet(HeapTargetCondition.always), value) })
     }
 
-    /** Whether this reference, dereferenced beforehand, may point to several values under one of its conditions. */
+    /** Whether this reference, dereferenced beforehand, may point to several values in one case of its conditions and guards. */
     def isAmbiguous: Boolean = this match {
       case NoHeapReference => false
       case ExactHeapReference(_: HeapValue) => false
       case ConditionalHeapReference(_, thenn, elze) => thenn.isAmbiguous || elze.isAmbiguous
+      case EqualityGuardedHeapReference(_, _, thenn, elze) => thenn.isAmbiguous || elze.isAmbiguous
       case _ => true
     }
 
     /** Whether this reference may designate an opaque location. */
     def isOpaque: Boolean = toSet.exists(_.isOpaque)
+
+    private def fold[B](leaf: HeapReference => B)(condition: (Expr, B, B) => B, guard: (Expr, Expr, B, B) => B): B = this match {
+      case ConditionalHeapReference(c, thenn, elze) => condition(c, thenn.fold(leaf)(condition, guard), elze.fold(leaf)(condition, guard))
+      case EqualityGuardedHeapReference(left, right, thenn, elze) => guard(left, right, thenn.fold(leaf)(condition, guard), elze.fold(leaf)(condition, guard))
+      case other => leaf(other)
+    }
   }
 
   object HeapReference {
@@ -444,31 +492,159 @@ trait HeapApproximations extends CallResults { self: HeapApproximationPoints =>
     def union(references: Iterable[HeapReference]): HeapReference =
       references.foldLeft(NoHeapReference: HeapReference)(_.union(_))
 
-    /** `thenn` when `condition` holds and `elze` otherwise, simplified: nested choices on the same condition are resolved and identical branches merged. */
-    def conditional(condition: Expr, thenn: HeapReference, elze: HeapReference): HeapReference = {
-      def assume(reference: HeapReference, holds: Boolean): HeapReference = reference match {
-        case ConditionalHeapReference(`condition`, thenThenn, elseElze) =>
-          assume(if (holds) thenThenn else elseElze, holds)
+    /** `thenn` if the indices `left` and `right` differ and `elze` otherwise, simplified as by `conditional`: the indices are put in a
+     * fixed order, an atom that `decide` settles alone is resolved, and each side drops the guards that contradict it.
+     */
+    def guarded(left: Expr, right: Expr, thenn: HeapReference, elze: HeapReference): HeapReference = {
+      def key(e: Expr): (String, String) = (e.toString, exprOps.variablesOf(e).toSeq.map(_.id.uniqueName).sorted.mkString(","))
 
-        case ConditionalHeapReference(other, otherThenn, otherElze) =>
-          val assumedThenn = assume(otherThenn, holds)
-          val assumedElze = assume(otherElze, holds)
+      val (first, second) = if (Ordering[(String, String)].gt(key(left), key(right))) (right, left) else (left, right)
 
-          if (assumedThenn == assumedElze) assumedThenn else ConditionalHeapReference(other, assumedThenn, assumedElze)
-
-        case other =>
-          other
+      decide(Seq.empty, first, second) match {
+        case Some(true) => return thenn
+        case Some(false) => return elze
+        case None =>
       }
 
+      val simplifiedThenn = assume(thenn, Seq((first, second, true)))
+      val simplifiedElze = assume(elze, Seq((first, second, false)))
+
+      if (simplifiedThenn == simplifiedElze) {
+        return simplifiedThenn
+      }
+
+      EqualityGuardedHeapReference(first, second, simplifiedThenn, simplifiedElze)
+    }
+
+    /** Whether the indices `left` and `right` differ where each atom of `atoms`, two indices and whether they differ, holds: they are
+     * equal when a chain of equal atoms links them, and differ when a differing atom links their chains or when their chains hold two
+     * distinct literals or two distinct constant offsets of a same expression. None when the atoms do not settle it.
+     */
+    def decide(atoms: Seq[(Expr, Expr, Boolean)], left: Expr, right: Expr): Option[Boolean] = {
+      def constant(e: Expr): Option[BigInt] = e match {
+        case IntegerLiteral(value) => Some(value)
+        case Int32Literal(value) => Some(BigInt(value))
+        case _ => None
+      }
+
+      def shifted(e: Expr): (Expr, BigInt) = e match {
+        case Plus(base, offset) if constant(offset).isDefined => (base, constant(offset).get)
+        case Plus(offset, base) if constant(offset).isDefined => (base, constant(offset).get)
+        case Minus(base, offset) if constant(offset).isDefined => (base, -constant(offset).get)
+        case _ if constant(e).isDefined => (UnitLiteral(), constant(e).get)
+        case _ => (e, BigInt(0))
+      }
+
+      def isDistinct(first: Expr, second: Expr): Boolean = (first, second) match {
+        case (_: Literal[?], _: Literal[?]) if constant(first).isEmpty || constant(second).isEmpty => first != second
+        case _ =>
+          val (firstBase, firstOffset) = shifted(first)
+          val (secondBase, secondOffset) = shifted(second)
+
+          firstBase == secondBase && firstOffset != secondOffset
+      }
+
+      val classes = atoms.foldLeft(Seq.empty[Set[Expr]]) {
+        case (classes, (first, second, false)) =>
+          val (joined, others) = classes.partition(members => members(first) || members(second))
+
+          others :+ joined.foldLeft(OrderedSet(first, second))(_ ++ _)
+
+        case (classes, _) =>
+          classes
+      }
+
+      def classOf(e: Expr): Set[Expr] = classes.find(_(e)).getOrElse(OrderedSet(e))
+
+      val leftClass = classOf(left)
+      val rightClass = classOf(right)
+
+      if (leftClass(right)) {
+        return Some(false)
+      }
+
+      val isLinked = atoms.exists {
+        case (first, second, true) => (leftClass(first) && rightClass(second)) || (leftClass(second) && rightClass(first))
+        case _ => false
+      }
+
+      if (isLinked || leftClass.exists(member => rightClass.exists(isDistinct(member, _)))) {
+        return Some(true)
+      }
+
+      None
+    }
+
+    /** Whether the atoms of `atoms`, two indices and whether they differ, can all hold together (see `decide`). */
+    def isConsistent(atoms: Seq[(Expr, Expr, Boolean)]): Boolean =
+      atoms.indices.forall { index =>
+        val (left, right, differ) = atoms(index)
+
+        decide(atoms.patch(index, Nil, 1), left, right).forall(_ == differ)
+      }
+
+    /** `thenn` when `condition` holds and `elze` otherwise, simplified: nested choices on the same condition are resolved and identical branches merged. */
+    def conditional(condition: Expr, thenn: HeapReference, elze: HeapReference): HeapReference = {
       condition match {
         case Not(inner) => return conditional(inner, elze, thenn)
         case _ =>
       }
 
-      val simplifiedThenn = assume(thenn, true)
-      val simplifiedElze = assume(elze, false)
+      val simplifiedThenn = assume(thenn, condition, holds = true)
+      val simplifiedElze = assume(elze, condition, holds = false)
 
       if (simplifiedThenn == simplifiedElze) simplifiedThenn else ConditionalHeapReference(condition, simplifiedThenn, simplifiedElze)
+    }
+
+    private def assume(reference: HeapReference, condition: Expr, holds: Boolean): HeapReference = reference match {
+      case ConditionalHeapReference(`condition`, thenn, elze) =>
+        assume(if (holds) thenn else elze, condition, holds)
+
+      case ConditionalHeapReference(other, otherThenn, otherElze) =>
+        val assumedThenn = assume(otherThenn, condition, holds)
+        val assumedElze = assume(otherElze, condition, holds)
+
+        if ((assumedThenn eq otherThenn) && (assumedElze eq otherElze)) reference
+        else if (assumedThenn == assumedElze) assumedThenn
+        else ConditionalHeapReference(other, assumedThenn, assumedElze)
+
+      case EqualityGuardedHeapReference(left, right, otherThenn, otherElze) =>
+        val assumedThenn = assume(otherThenn, condition, holds)
+        val assumedElze = assume(otherElze, condition, holds)
+
+        if ((assumedThenn eq otherThenn) && (assumedElze eq otherElze)) reference
+        else if (assumedThenn == assumedElze) assumedThenn
+        else EqualityGuardedHeapReference(left, right, assumedThenn, assumedElze)
+
+      case other =>
+        other
+    }
+
+    private def assume(reference: HeapReference, atoms: Seq[(Expr, Expr, Boolean)]): HeapReference = reference match {
+      case EqualityGuardedHeapReference(left, right, thenn, elze) =>
+        decide(atoms, left, right) match {
+          case Some(differ) =>
+            assume(if (differ) thenn else elze, atoms)
+
+          case None =>
+            val assumedThenn = assume(thenn, atoms :+ ((left, right, true)))
+            val assumedElze = assume(elze, atoms :+ ((left, right, false)))
+
+            if ((assumedThenn eq thenn) && (assumedElze eq elze)) reference
+            else if (assumedThenn == assumedElze) assumedThenn
+            else EqualityGuardedHeapReference(left, right, assumedThenn, assumedElze)
+        }
+
+      case ConditionalHeapReference(condition, thenn, elze) =>
+        val assumedThenn = assume(thenn, atoms)
+        val assumedElze = assume(elze, atoms)
+
+        if ((assumedThenn eq thenn) && (assumedElze eq elze)) reference
+        else if (assumedThenn == assumedElze) assumedThenn
+        else ConditionalHeapReference(condition, assumedThenn, assumedElze)
+
+      case other =>
+        other
     }
   }
 
@@ -487,6 +663,7 @@ trait HeapApproximations extends CallResults { self: HeapApproximationPoints =>
       case ExactHeapReference(r) => AmbiguousHeapReference(OrderedSet(reference, r))
       case AmbiguousHeapReference(rs) => AmbiguousHeapReference(rs + reference)
       case conditional: ConditionalHeapReference => conditional.union(this)
+      case guarded: EqualityGuardedHeapReference => guarded.union(this)
     }
 
     def toSet: Set[HeapObject] = OrderedSet(reference)
@@ -499,6 +676,7 @@ trait HeapApproximations extends CallResults { self: HeapApproximationPoints =>
       case ExactHeapReference(r) => AmbiguousHeapReference(references + r)
       case AmbiguousHeapReference(rs) => AmbiguousHeapReference(references ++ rs)
       case conditional: ConditionalHeapReference => conditional.union(this)
+      case guarded: EqualityGuardedHeapReference => guarded.union(this)
     }
 
     def toSet: Set[HeapObject] = references
@@ -512,6 +690,22 @@ trait HeapApproximations extends CallResults { self: HeapApproximationPoints =>
 
       case _ =>
         HeapReference.conditional(condition, thenn.union(other), elze.union(other))
+    }
+
+    def toSet: Set[HeapObject] = thenn.toSet ++ elze.toSet
+  }
+
+  /** `thenn` if the indices or keys `left` and `right` of two elements of a collection differ, and `elze` if they are equal, the two
+   * elements then being one. The rewrite asserts `left != right` where what it emits depends on the distinction; an atom that names
+   * a variable out of scope is unknown, both sides possible. Build it with `HeapReference.guarded`.
+   */
+  case class EqualityGuardedHeapReference(left: Expr, right: Expr, thenn: HeapReference, elze: HeapReference) extends HeapReference {
+    def union(other: HeapReference): HeapReference = other match {
+      case EqualityGuardedHeapReference(`left`, `right`, otherThenn, otherElze) =>
+        HeapReference.guarded(left, right, thenn.union(otherThenn), elze.union(otherElze))
+
+      case _ =>
+        HeapReference.guarded(left, right, thenn.union(other), elze.union(other))
     }
 
     def toSet: Set[HeapObject] = thenn.toSet ++ elze.toSet
@@ -596,6 +790,45 @@ trait HeapApproximations extends CallResults { self: HeapApproximationPoints =>
       }
 
       resolveFrom(source, OrderedSet.empty)
+    }
+
+    /** `reference` with every location replaced by what it points to, except the opaque locations. The atoms of the guards met on the
+     * way are conjoined with `atoms`, and a guard they settle (see `HeapReference.decide`) is replaced by the side they choose.
+     */
+    def dereference(reference: HeapReference, atoms: Seq[(Expr, Expr, Boolean)] = Seq.empty): HeapReference = {
+      def dereferenceFrom(reference: HeapReference, visited: Set[HeapLocation], atoms: Seq[(Expr, Expr, Boolean)]): HeapReference = reference match {
+        case ExactHeapReference(_: HeapOpaqueLocation) =>
+          reference
+
+        case ExactHeapReference(location: HeapLocation) if visited(location) =>
+          NoHeapReference
+
+        case ExactHeapReference(location: HeapLocation) =>
+          dereferenceFrom(apply(location), visited + location, atoms)
+
+        case AmbiguousHeapReference(targets) =>
+          targets.foldLeft(NoHeapReference: HeapReference)((result, target) => result.union(dereferenceFrom(ExactHeapReference(target), visited, atoms)))
+
+        case ConditionalHeapReference(condition, thenn, elze) =>
+          HeapReference.conditional(condition, dereferenceFrom(thenn, visited, atoms), dereferenceFrom(elze, visited, atoms))
+
+        case EqualityGuardedHeapReference(left, right, thenn, elze) =>
+          HeapReference.decide(atoms, left, right) match {
+            case Some(differ) =>
+              dereferenceFrom(if (differ) thenn else elze, visited, atoms)
+
+            case None =>
+              val dereferencedThenn = dereferenceFrom(thenn, visited, atoms :+ ((left, right, true)))
+              val dereferencedElze = dereferenceFrom(elze, visited, atoms :+ ((left, right, false)))
+
+              HeapReference.guarded(left, right, dereferencedThenn, dereferencedElze)
+          }
+
+        case _ =>
+          reference
+      }
+
+      dereferenceFrom(reference, OrderedSet.empty, atoms)
     }
 
     /** Points each object to the targets it has in either map. */

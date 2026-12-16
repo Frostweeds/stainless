@@ -234,20 +234,20 @@ class OperandHoisting(override val s: Trees)(override val t: s.type)(using overr
         case _ => OrderedSet.empty
       }(e)
 
-      /** Whether the call `call` passes an argument of mutable type or with effects. */
+      /** Whether the call `call` passes an argument that is not stable (see `isStableExpression`). */
       private def needsArgumentBindings(call: Expr): Boolean = {
         val Operator(args, _) = call: @unchecked
 
-        args.exists(arg => symbols.isMutableType(arg.getType) || exprOps.hasEffect(arg))
+        args.exists(arg => !symbols.isStableExpression(arg))
       }
 
-      /** The argument `argument`, bound unless it is of mutable type or immutable. */
+      /** The argument `argument`, bound unless it is stable (see `isStableExpression`). */
       private def hoistArgument(argument: Expr): Hoisted = {
-        if (symbols.isMutableType(argument.getType)) {
-          return Hoisted(Seq.empty, transform(argument))
+        if (symbols.isStableExpression(argument)) {
+          return Hoisted(Seq.empty, argument)
         }
 
-        bindUnlessImmutable(argument, "argument")
+        bind(argument, "argument")
       }
 
       /** Binds what is not a variable or a selection in the receiver `e`, with its indices. */

@@ -78,13 +78,16 @@ trait HeapApproximationGraphs extends HeapApproximationPoints {
     /** The id of the expression of this point. */
     def id: ExpressionID = ExpressionID(e)
 
-    /** The variables this point declares. */
-    def declaredVariables: Set[Identifier] = e match {
-      case Let(vd, _, _) => OrderedSet(vd.id)
-      case LetVar(vd, _, _) => OrderedSet(vd.id)
+    /** The declarations this point makes. */
+    def declarations: Seq[ValDef] = e match {
+      case Let(vd, _, _) => Seq(vd)
+      case LetVar(vd, _, _) => Seq(vd)
 
-      case _ => OrderedSet.empty
+      case _ => Seq.empty
     }
+
+    /** The variables this point declares. */
+    def declaredVariables: Set[Identifier] = declarations.map(_.id).toOrderedSet
 
     /** The variables this point gives a value to: those it declares, and the one it assigns. */
     def assignedVariables: Set[Identifier] = e match {
@@ -152,6 +155,30 @@ trait HeapApproximationGraphs extends HeapApproximationPoints {
     lazy val unmutatedParameters: Set[Identifier] =
       parameters.map(_.id).toOrderedSet -- points.values.collect { case ProgramPoint(_, _, ParameterCopy(_, parameter)) => parameter.id }
 
+    /** The declarations of the parameters and of the variables the body declares. */
+    lazy val declarations: Map[Identifier, ValDef] =
+      (parameters ++ points.values.toSeq.flatMap(_.declarations)).map(vd => vd.id -> vd).toOrderedMap
+
+    /** The point of the call each variable declared with the result of a call holds. */
+    lazy val resultCalls: Map[Identifier, ProgramPoint] =
+      points.values.toSeq.flatMap(point => point.e match {
+        case Let(vd, call @ (_: FunctionInvocation | _: ApplyLetRec | _: Application), _) => points.get(ExpressionID(call)).map(vd.id -> _)
+        case LetVar(vd, call @ (_: FunctionInvocation | _: ApplyLetRec | _: Application), _) => points.get(ExpressionID(call)).map(vd.id -> _)
+        case _ => None
+      }).toOrderedMap
+
+    /** The variables holding the result of a call that a write back reads. */
+    lazy val writtenBackResults: Set[Identifier] =
+      points.values.toSeq.flatMap(point => point.e match {
+        case writeBack @ ParameterWriteBack(_) =>
+          exprOps.collect[Identifier] {
+            case result @ CallResult() => exprOps.variablesOf(result).toSeq.map(_.id).toOrderedSet
+            case _ => OrderedSet.empty
+          }(writeBack.value)
+
+        case _ => OrderedSet.empty
+      }).toOrderedSet
+
     /** The results each point reads: those of its operands, except the one it passes on as its own. */
     lazy val dependsOn: Map[ExpressionID, Set[ExpressionID]] = points.map { case (id, point) =>
       val Deconstructor(operands, _) = point.e: @unchecked
@@ -210,6 +237,14 @@ trait HeapApproximationGraphs extends HeapApproximationPoints {
         id -> (read ++ capturedAfter.getOrElse(id, OrderedSet.empty))
       }
     }
+
+    /** For each loop, the renaming of the local variables out of scope at its head, those its body declares among them, to fresh
+     * variables that stand for their values in the previous iterations and that no point has in scope.
+     */
+    lazy val previousIterations: Map[ExpressionID, Map[Expr, Expr]] =
+      points.values.toSeq.collect { case point @ ProgramPoint(_, _, _: While) =>
+        point.id -> (locals -- variablesInScopeAt(point)).toSeq.map(identifier => (declarations(identifier).toVariable: Expr) -> (declarations(identifier).freshen.toVariable: Expr)).toOrderedMap
+      }.toOrderedMap
 
     /** Adds the point of `e`, at `scope`, indexed after the points already added. */
     private def withProgramPoint(scope: Int, e: Expr): HeapApproximationGraph = {

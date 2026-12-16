@@ -58,6 +58,14 @@ trait SymbolOps extends TypeOps with oo.SymbolOps { self =>
     immutableVariables && callFree
   }
 
+  /** Whether `e` keeps its object, or its value when immutable, wherever it is evaluated: a variable that is not a `var`, or an
+   * immutable expression.
+   */
+  def isStableExpression(e: Expr): Boolean = e match {
+    case v: Variable => !v.flags.contains(IsVar)
+    case _ => isImmutableExpression(e)
+  }
+
   def containsMutableType(e: Expr): Boolean =
     exprOps.exists(sub => isMutableType(sub.getType))(e)
 

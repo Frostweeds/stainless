@@ -1,0 +1,3 @@
+[ Error  ] UpdatedCopySharedCell.scala:10:5: a collection and its copy are both used after the copy -- they share their mutable elements
+               b(k).v = 7
+               ^

@@ -10,9 +10,14 @@ import inox.collections.*
 class StaleCaptureException(tree: inox.ast.Trees#Tree) extends AliasingRewriteException(tree,
   "this lambda captures a variable that is reassigned or refreshed in the function -- after imperative elimination the lambda would see a stale value")
 
-/** A refresh of a variable the body does not declare. */
+/** A refresh of a variable that the function does not declare, or that is not in scope where the refresh is made. */
 class UnknownVariableException(tree: inox.ast.Trees#Tree) extends AliasingRewriteException(tree,
   "a refresh targets a variable that is not declared in the function body -- this indicates a gap in AssignmentRewrite's analysis")
+
+/** A refresh of a parameter that the function does not mutate, so that the change would not reach its caller. */
+class UnmutatedParameterException(tree: inox.ast.Trees#Tree, parameter: String) extends AliasingRewriteException(tree,
+  "this mutation also changes a parameter through an alias, but the function does not mutate that parameter, so its caller would not see the change",
+  Seq(s"`$parameter` holds an object this mutation changes"))
 
 /** A refresh under a branch condition that is out of scope. */
 class ConditionOutOfScopeException(tree: inox.ast.Trees#Tree) extends AliasingRewriteException(tree,
@@ -32,46 +37,19 @@ class AmbiguousAliasException(tree: inox.ast.Trees#Tree, facts: Seq[String]) ext
 class InnerAliasException(tree: inox.ast.Trees#Tree, facts: Seq[String]) extends AliasingRewriteException(tree,
   "an object inside this call's argument is also reachable from outside the argument -- the callee may mutate or replace it, so its outside aliases cannot be refreshed definitely", facts)
 
-/** An element indexed by a variable going out of scope while still reachable, for the reasons `facts` gives. */
-class DanglingIndexException(tree: inox.ast.Trees#Tree, facts: Seq[String]) extends AliasingRewriteException(tree,
-  "this collection element is indexed by a variable that goes out of scope while the element is still reachable", facts)
-
 trait AssignmentRewrites extends HeapApproximationAnalyses {
   import s._
 
-  /** Makes `holder` take `value` again after a mutation, when `condition` holds. */
-  case class Refresh(holder: Variable, value: Expr, condition: Expr)
-
-  /** A variable followed by the steps of a selection such as `x.f(i)._1`. */
-  case class VariablePath(root: Variable, accessors: Seq[HeapAccessor]) {
-    /** Whether `dependency` is exactly this path. */
-    def isPathOf(dependency: HeapTargetDependency): Boolean =
-      dependency.variable == root.id && dependency.accessors == accessors
-
-    /** Whether `dependency` starts with this path. */
-    def isPrefixOf(dependency: HeapTargetDependency): Boolean =
-      dependency.variable == root.id && dependency.accessors.startsWith(accessors)
-  }
-
-  object VariablePath {
-    /** The path of the selection `e`, which must start at a variable. */
-    def of(e: Expr): VariablePath = HeapAccessor.fromExpression(e) match {
-      case (root: Variable, accessors) => VariablePath(root, accessors)
-      case _ => throw UnrebuildableValueException(e)
-    }
-  }
-
-  /** What the rewrite knows at an expression: the analysis of the function it is in, the variables the body declares, those in
-   * scope with their declarations, the calls whose results variables in scope hold, those of these variables a write back reads, and
-   * the calls of the body whose results a write back reads.
+  /** What the rewrite knows at an expression: the analysis of the function it is in, the variables the body declares, those of them
+   * a refresh may assign (all but the parameters of its local functions), those it mentions, and the variables in scope with their
+   * declarations.
    */
-  case class RewriteContext(
+  private case class RewriteContext(
     analysis: HeapApproximationAnalysis,
     declared: Set[Identifier],
-    writingCalls: Set[ExpressionID],
-    scope: Map[Identifier, ValDef],
-    resultCalls: Map[Identifier, ProgramPoint],
-    pendingResults: Set[Identifier]
+    refreshable: Set[Identifier],
+    mentioned: Set[Identifier],
+    scope: Map[Identifier, ValDef]
   ) {
     /** The context in the function whose full body is `fullBody`: its own analysis when it has one, with `params` in scope. */
     def withFunction(fullBody: Expr, params: Seq[ValDef]): RewriteContext = {
@@ -82,85 +60,52 @@ trait AssignmentRewrites extends HeapApproximationAnalyses {
       copy(analysis = functionAnalysis, scope = scope ++ params.map(vd => vd.id -> vd))
     }
 
-    /** The context in `rest`, where `vd` holds `value`: the call `value` is, and whether a write back of `rest` reads its result. */
-    def withBinding(vd: ValDef, value: Expr, rest: Expr): RewriteContext = {
-      val call = value match {
-        case _: FunctionInvocation | _: ApplyLetRec | _: Application => analysis.graph.points.get(ExpressionID(value))
-        case _ => None
-      }
-
-      val isPending = RewriteContext.isWrittenBack(vd, rest)
-
-      copy(
-        scope = scope + (vd.id -> vd),
-        resultCalls = call.fold(resultCalls)(point => resultCalls + (vd.id -> point)),
-        pendingResults = if (isPending) pendingResults + vd.id else pendingResults
-      )
-    }
-
-    /** Whether the call `e` has its result read by a write back, so that it writes into its arguments. */
-    def isWritingCall(e: Expr): Boolean =
-      writingCalls(ExpressionID(e))
+    /** The context where `vd` is in scope. */
+    def withBinding(vd: ValDef): RewriteContext =
+      copy(scope = scope + (vd.id -> vd))
 
     /** Whether `e` is a program point of the analysis. */
     def isAnalyzed(e: Expr): Boolean =
       analysis.graph.points.contains(ExpressionID(e))
 
-    /** The heap at `e`, when `e` is a program point that the analysis reaches. */
-    def resolveHeapAt(e: Expr): Option[HeapPointApproximation] =
-      analysis.heapAt.get(ExpressionID(e))
-
-    /** The variable `identifier`, which must be in scope at `tree`. */
-    def resolveVariable(tree: Expr, identifier: Identifier): Variable =
-      scope.get(identifier)
-        .map(_.toVariable)
-        .getOrElse(throw UnknownVariableException(tree))
-
-    /** Whether `e` mentions a variable of the body that is not in scope. */
+    /** Whether `e` mentions a variable that is not in scope: one the body declares elsewhere, or one the body never mentions, such as
+     * a local of a callee or one standing for the previous iterations of a loop.
+     */
     def isOutOfScope(e: Expr): Boolean =
-      exprOps.variablesOf(e).exists(variable => declared(variable.id) && !scope.contains(variable.id))
+      exprOps.variablesOf(e).exists(variable => !scope.contains(variable.id) && (declared(variable.id) || !mentioned(variable.id)))
   }
 
-  object RewriteContext {
+  private object RewriteContext {
     /** The context at the start of `body`, analyzed by `analysis`: its parameters in scope. */
     def initial(analysis: HeapApproximationAnalysis, body: Expr): RewriteContext = {
-      val declared = exprOps.collect[Identifier] {
+      val refreshable = exprOps.collect[Identifier] {
         case Let(vd, _, _) => OrderedSet(vd.id)
         case LetVar(vd, _, _) => OrderedSet(vd.id)
         case Lambda(params, _) => params.map(_.id).toOrderedSet
         case _ => OrderedSet.empty
       }(body)
 
-      val writingCalls = exprOps.collect[ExpressionID] {
-        case Let(vd, call @ (_: FunctionInvocation | _: ApplyLetRec | _: Application), rest) if isWrittenBack(vd, rest) => OrderedSet(ExpressionID(call))
+      val declared = refreshable ++ exprOps.collect[Identifier] {
+        case LetRec(fds, _) => fds.flatMap(_.params.map(_.id)).toOrderedSet
         case _ => OrderedSet.empty
       }(body)
 
-      RewriteContext(analysis, declared, writingCalls, analysis.graph.parameters.map(vd => vd.id -> vd).toOrderedMap, OrderedMap.empty, OrderedSet.empty)
+      val mentioned = exprOps.collect[Identifier] {
+        case v: Variable => OrderedSet(v.id)
+        case _ => OrderedSet.empty
+      }(body)
+
+      RewriteContext(analysis, declared, refreshable, mentioned, analysis.graph.parameters.map(vd => vd.id -> vd).toOrderedMap)
     }
-
-    private def isWrittenBack(vd: ValDef, rest: Expr): Boolean = exprOps.exists {
-      case writeBack @ ParameterWriteBack(_) =>
-        exprOps.exists {
-          case result @ CallResult() => exprOps.variablesOf(result).exists(_.id == vd.id)
-          case _ => false
-        }(writeBack.value)
-
-      case _ =>
-        false
-    }(rest)
   }
 
   /** Rewrites `body` from its heap `analysis`, in two passes. `transformAssignment` makes the refreshes of each mutation, write back
-   * and call that mutates a capture follow it, and each update and call assert the distinct indices it relies on. `transformDeclaration`
+   * and call that mutates a capture follow it, only as the analysis of the function it is in finds them (see
+   * `HeapApproximationAnalysis.resolveRefreshes`), and asserts before each expression the atoms that analysis recorded for it (see
+   * `HeapApproximationAnalysis.obligationsAt`); an assertion that names a variable out of scope is rejected. `transformDeclaration`
    * then makes each variable assigned a `var`.
    */
-  class AssignmentRewriter(body: Expr, analysis: HeapApproximationAnalysis)(using symbols: Symbols) {
-    private lazy val capturedMutations: Map[Identifier, Set[Identifier]] = analysis.functionAnalyses
-      .collect { case function: LocalFunctionAnalysis => function.definition.fd.id -> function.resolveCapturedMutations }
-      .toOrderedMap
-      .withDefaultValue(OrderedSet.empty)
-
+  private class AssignmentRewriter(body: Expr, analysis: HeapApproximationAnalysis)(using symbols: Symbols) {
     /** `body` rewritten, after rejecting the lambdas that capture a variable it assigns or refreshes. */
     def rewrite(): Expr = {
       val assigned = transformAssignment(RewriteContext.initial(analysis, body), body)
@@ -221,70 +166,46 @@ trait AssignmentRewrites extends HeapApproximationAnalyses {
         builder(children.map(transformAssignment(context, _))).copiedFrom(e)
       }
 
-      def refreshed(e: Expr, refreshes: Seq[Refresh]): Expr =
-        transformAssignment(context, Block(refreshes.map(refreshStatement(context, e, _)), UnitLiteral().copiedFrom(e)).copiedFrom(e))
-
       def asserted(e: Expr, assertions: Seq[Expr], rest: Expr): Expr =
         assertions.foldRight(rest)(withAssertion(context, e, _, _))
 
-      def transformWriteBack(e: Assignment): Expr = (e, context.resolveHeapAt(e)) match {
-        case (ParameterWriteBack(target), Some(heap)) => refreshed(e, writeBackRefreshes(context, e, heap, target))
-        case (ParameterWriteBack(_), None) if context.isAnalyzed(e) => refreshed(e, Seq.empty)
-        case _ => transformChildren(e)
-      }
+      def useAssertions: Seq[Expr] =
+        context.analysis.obligationsAt.get(ExpressionID(e)).toSeq.flatten.map { case (left, right) => Not(Equals(left, right).copiedFrom(e)).copiedFrom(e) }
 
-      def transformMutation(e: Expr, receiver: Expr, accessor: HeapAccessor, value: Expr): Expr = context.resolveHeapAt(e) match {
-        case Some(heap) => refreshed(e, mutationRefreshes(context, e, heap, receiver, accessor, value))
-        case None if context.isAnalyzed(e) => refreshed(e, Seq.empty)
-        case None => transformChildren(e)
-      }
+      def refreshes: Seq[Expr] =
+        context.analysis.graph.points.get(ExpressionID(e)).toSeq.flatMap(context.analysis.resolveRefreshes).map(refreshStatement(context, e, _))
 
-      def transformFieldAssignment(e: FieldAssignment): Expr =
-        transformMutation(e, e.obj, FieldAccessor(e.selector), e.value)
+      def refreshed: Expr =
+        transformAssignment(context, Block(refreshes, UnitLiteral().copiedFrom(e)).copiedFrom(e))
 
-      def transformArrayUpdate(e: ArrayUpdate): Expr = {
-        val assertions = context.resolveHeapAt(e).toSeq.flatMap(updateAssertions(context, e, _, e.array, e.index))
+      def transformApplyLetRec(call: ApplyLetRec): Expr = {
+        val callRefreshes = refreshes
 
-        asserted(e, assertions, transformMutation(e, e.array, ElementAccessor(e.index), e.value))
-      }
-
-      def transformMutableMapUpdate(e: MutableMapUpdate): Expr = {
-        val assertions = context.resolveHeapAt(e).toSeq.flatMap(updateAssertions(context, e, _, e.map, e.key))
-
-        asserted(e, assertions, transformMutation(e, e.map, ElementAccessor(e.key), e.value))
-      }
-
-      def transformApplyLetRec(e: ApplyLetRec): Expr = {
-        val heap = context.resolveHeapAt(e)
-        val assertions = heap.toSeq.filter(_ => context.isWritingCall(e) || capturedMutations(e.id).nonEmpty).flatMap(argumentAssertions(context, e, _, e.args))
-        val called = heap match {
-          case Some(heap) if capturedMutations(e.id).nonEmpty =>
-            val result = ValDef.fresh("result", e.getType).copiedFrom(e)
-            val statements = captureRefreshes(context, e, heap).map(refreshStatement(context, e, _))
-
-            Let(result, transformChildren(e), transformAssignment(context, Block(statements, result.toVariable).copiedFrom(e))).copiedFrom(e)
-
-          case _ =>
-            transformChildren(e)
+        if (callRefreshes.isEmpty) {
+          return transformChildren(call)
         }
 
-        asserted(e, assertions, called)
+        val result = ValDef.fresh("result", call.getType).copiedFrom(call)
+
+        Let(result, transformChildren(call), transformAssignment(context, Block(callRefreshes, result.toVariable).copiedFrom(call))).copiedFrom(call)
       }
 
-      def transformAnnotated(e: Annotated): Expr = {
-        if (!e.flags.exists(flag => ParameterWriteBack.location(flag).isDefined || flag == ParameterCopy.flag)) {
-          return transformChildren(e)
+      def transformAnnotated(annotated: Annotated): Expr = {
+        def isMarker(flag: Flag): Boolean = ParameterWriteBack.location(flag).isDefined || flag == ParameterCopy.flag
+
+        if (!annotated.flags.exists(isMarker)) {
+          return transformChildren(annotated)
         }
 
-        Annotated(transformAssignment(context, e.body), e.flags.filter(flag => ParameterWriteBack.location(flag).isEmpty && flag != ParameterCopy.flag)).copiedFrom(e)
+        Annotated(transformAssignment(context, annotated.body), annotated.flags.filterNot(isMarker)).copiedFrom(annotated)
       }
 
-      e match {
+      val transformed = e match {
         case Let(vd, value, rest) =>
-          Let(vd, transformAssignment(context, value), transformAssignment(context.withBinding(vd, value, rest), rest)).copiedFrom(e)
+          Let(vd, transformAssignment(context, value), transformAssignment(context.withBinding(vd), rest)).copiedFrom(e)
 
         case LetVar(vd, value, rest) =>
-          LetVar(vd, transformAssignment(context, value), transformAssignment(context.withBinding(vd, value, rest), rest)).copiedFrom(e)
+          LetVar(vd, transformAssignment(context, value), transformAssignment(context.withBinding(vd), rest)).copiedFrom(e)
 
         case Lambda(params, lambdaBody) =>
           Lambda(params, transformAssignment(context.withFunction(lambdaBody, params), lambdaBody)).copiedFrom(e)
@@ -294,16 +215,14 @@ trait AssignmentRewrites extends HeapApproximationAnalyses {
 
           LetRec(transformedFds, transformAssignment(context, rest)).copiedFrom(e)
 
-        case e: Assignment => transformWriteBack(e)
-        case e: FieldAssignment => transformFieldAssignment(e)
-        case e: ArrayUpdate => transformArrayUpdate(e)
-        case e: MutableMapUpdate => transformMutableMapUpdate(e)
-        case e: ApplyLetRec => transformApplyLetRec(e)
-        case e: FunctionInvocation if context.isWritingCall(e) => asserted(e, context.resolveHeapAt(e).toSeq.flatMap(argumentAssertions(context, e, _, e.args)), transformChildren(e))
-        case e: Application if context.isWritingCall(e) => asserted(e, context.resolveHeapAt(e).toSeq.flatMap(argumentAssertions(context, e, _, e.args)), transformChildren(e))
-        case e: Annotated => transformAnnotated(e)
+        case ParameterWriteBack(_) if context.isAnalyzed(e) => refreshed
+        case _: FieldAssignment | _: ArrayUpdate | _: MutableMapUpdate if context.isAnalyzed(e) => refreshed
+        case call: ApplyLetRec => transformApplyLetRec(call)
+        case annotated: Annotated => transformAnnotated(annotated)
         case _ => transformChildren(e)
       }
+
+      asserted(e, useAssertions, transformed)
     }
 
     private def transformDeclaration(promoted: Set[Identifier], e: Expr): Expr = {
@@ -327,6 +246,14 @@ trait AssignmentRewrites extends HeapApproximationAnalyses {
     }
 
     private def refreshStatement(context: RewriteContext, tree: Expr, refresh: Refresh): Expr = {
+      if (!context.scope.contains(refresh.holder.id)) {
+        throw UnknownVariableException(tree)
+      }
+
+      if (!context.refreshable(refresh.holder.id)) {
+        throw UnmutatedParameterException(tree, refresh.holder.id.name)
+      }
+
       if (context.isOutOfScope(refresh.condition)) {
         throw ConditionOutOfScopeException(tree)
       }
@@ -353,330 +280,15 @@ trait AssignmentRewrites extends HeapApproximationAnalyses {
 
       Assert(condition, Some("distinct collection indices"), rest).copiedFrom(tree)
     }
-
-    private def distinctAssertions(tree: Expr, indices: Iterable[(Expr, Expr)]): Seq[Expr] =
-      indices.toSeq.distinct.map { case (first, second) => Not(Equals(first, second).copiedFrom(tree)).copiedFrom(tree) }
-
-    private def updateAssertions(context: RewriteContext, tree: Expr, heap: HeapPointApproximation, collection: Expr, index: Expr): Seq[Expr] = {
-      def knownValue(reference: HeapReference, condition: HeapTargetCondition): Option[HeapValue] = reference match {
-        case ExactHeapReference(value: HeapValue) => Some(value)
-        case ConditionalHeapReference(choice, thenn, elze) =>
-          condition.choices.find(_._1 == choice) match {
-            case Some((_, true)) => knownValue(thenn, condition)
-            case Some((_, false)) => knownValue(elze, condition)
-            case None => knownValue(thenn, condition).filter(knownValue(elze, condition).contains)
-          }
-        case _ => None
-      }
-
-      def needsDistinctIndex(slot: HeapElement): Boolean = {
-        val contents = heap.references(slot)
-        val written = heap.references(HeapElement(slot.owner, ElementAccessor(index)))
-
-        // A shared location preserves aliasing even if its value is ambiguous.
-        contents match {
-          case ExactHeapReference(location: HeapLocation) if !location.isOpaque && contents == written =>
-            return false
-          case _ =>
-        }
-
-        val graph = heap.resolveObjectGraph(slot)
-        lazy val currentValue = heap.dereference(contents)
-        lazy val writtenValue = heap.dereference(written)
-
-        def preservesContents(condition: HeapTargetCondition): Boolean =
-          knownValue(currentValue, condition).exists(knownValue(writtenValue, condition).contains)
-
-        try {
-          // Another slot of the same collection can keep the old contents alive after this slot is overwritten.
-          val dependencies = heap.resolveDependencyGraph(graph).dependencies
-          dependenciesOn(dependencies, graph.targets).exists { dependency =>
-            !dependency.isReachable(slot) && !preservesContents(dependency.condition)
-          }
-        } catch {
-          case _: HeapError => true
-        }
-      }
-
-      val location = context.analysis.resolveLocation(heap, collection)
-      val otherIndices = heap.resolveValues(location)
-        .flatMap(heap.resolveElements)
-        .filterNot(_.index == index)
-        .filter(needsDistinctIndex)
-        .map(_.index)
-
-      distinctAssertions(tree, otherIndices.map(index -> _))
-    }
-
-    private def argumentAssertions(context: RewriteContext, tree: Expr, heap: HeapPointApproximation, args: Seq[Expr]): Seq[Expr] = {
-      def firstDifference(first: Seq[HeapAccessor], second: Seq[HeapAccessor]): Option[(Expr, Expr)] =
-        first
-          .zip(second)
-          .dropWhile { case (left, right) => left == right }
-          .headOption
-          .collect { case (ElementAccessor(left), ElementAccessor(right)) => left -> right }
-
-      val mutableArgs = args.filter(arg => symbols.isMutableType(arg.getType))
-      val dependencies = mutableArgs.map { arg =>
-        val graph = heap.resolveObjectGraph(context.analysis.resolveLocation(heap, arg))
-        val targets: Set[HeapObject] = graph.targets.values.toOrderedSet
-
-        val found = try {
-          heap.resolveDependencyGraph(graph).dependencies
-        } catch {
-          case error: HeapError => throw SharedArgumentException(tree, error.facts)
-        }
-
-        found.toSeq.filter(dependency => targets(dependency.target))
-      }
-
-      val differences = for {
-        i <- dependencies.indices
-        j <- dependencies.indices
-        if i < j
-        first <- dependencies(i)
-        second <- dependencies(j)
-        if first.variable == second.variable
-        indices <- firstDifference(first.accessors, second.accessors)
-      } yield indices
-
-      distinctAssertions(tree, differences)
-    }
-
-    private def pathRefresh(context: RewriteContext, tree: Expr, identifier: Identifier, accessors: Seq[HeapAccessor], value: Expr, condition: Set[HeapTargetCondition]): Refresh = {
-      val holder = context.resolveVariable(tree, identifier)
-
-      Refresh(holder, HeapAccessor.updated(holder, accessors, value), HeapTargetCondition.toExpression(condition, tree))
-    }
-
-    private def dependenciesOn(dependencies: HeapTargetDependencySet, targets: HeapTargetSet): Seq[HeapTargetDependency] =
-      dependencies.toSeq.flatMap { dependency =>
-        dependency.target match {
-          case value: HeapValue =>
-            targets.conditionsOf(value).toSeq
-              .filterNot(dependency.condition.isDisjoint)
-              .map(condition => dependency.copy(condition = dependency.condition.and(condition)))
-
-          case _ =>
-            Seq.empty
-        }
-      }
-
-    private def elementRefreshes(context: RewriteContext, tree: Expr, heap: HeapPointApproximation, dependencies: HeapTargetDependencySet, targets: HeapTargetSet): Seq[Refresh] = {
-      def firstHeld(dependency: HeapTargetDependency): HeapObject =
-        dependency.slots.headOption.fold(dependency.target)(_.owner)
-
-      val mutated = targets.values
-      val traversed = mutated ++ dependenciesOn(dependencies, targets).flatMap(_.values)
-      val collections: Set[HeapValue] = (traversed -- mutated).filter(value => heap.contains(value.elements))
-      val reachable = HeapTargetSet.from(collections.flatMap(heap.resolveObjectGraph(_).targets.targets))
-      val bound = reachable.filter(target => !traversed(target.value))
-
-      bound.targets.toSeq.flatMap { target =>
-        val dependencyGraph = heap.resolveDependencyGraph(heap.resolveObjectGraph(target.value))
-        val dependencies = dependenciesOn(dependencyGraph.dependencies, HeapTargetSet(OrderedSet(target)))
-          .filterNot(dependency => context.pendingResults(dependency.variable))
-        val source = dependencies.find(_.values.exists(collections))
-        val sourceConditions = source.toSeq
-          .flatMap(sourcePath => dependencies.filter(dependency => dependency.variable == sourcePath.variable && dependency.slots == sourcePath.slots))
-          .map(_.condition)
-          .toOrderedSet
-        val aliases = dependencies.filterNot { dependency =>
-          source.exists(sourcePath => (sourcePath.variable == dependency.variable && sourcePath.slots == dependency.slots) || (sourcePath.accessors == dependency.accessors && firstHeld(sourcePath) == firstHeld(dependency)))
-        }
-
-        if (aliases.nonEmpty && source.isEmpty) {
-          throw AmbiguousAliasException(tree, Seq(
-            s"${aliases.map(_.asString).toSeq.distinct.sorted.mkString(" and ")} hold ${target.value.asString}, an element of ${collections.map(_.asString).toSeq.distinct.sorted.mkString(" or ")}",
-            "no path through that collection reaches it"
-          ))
-        }
-
-        aliases.foreach(dependencyGraph.ensureNotAmbiguous)
-
-        val conditionsByPath = aliases.orderedGroupMapReduce(dependency => (dependency.variable, dependency.accessors))(dependency => HeapTargetCondition.and(OrderedSet(dependency.condition), sourceConditions))(_ ++ _)
-
-        conditionsByPath.toSeq.map { case ((identifier, accessors), conditions) =>
-          val value = HeapAccessor.toExpression(context.resolveVariable(tree, source.get.variable), source.get.accessors)
-
-          pathRefresh(context, tree, identifier, accessors, value, conditions)
-        }
-      }
-    }
-
-    private def aliasRefreshes(context: RewriteContext, tree: Expr, heap: HeapPointApproximation, dependencyGraph: HeapObjectDependencyGraph, dependencies: HeapTargetDependencySet, receiver: Expr, ownPath: VariablePath, sharing: Seq[HeapTargetDependency], targets: HeapTargetSet, excluded: Set[Identifier]): Seq[Refresh] = {
-      def isCyclic(accessors: Seq[HeapAccessor]): Boolean = targets.targets.exists { target =>
-        accessors.exists(_.isInstanceOf[ElementAccessor]) || heap.resolveObjectGraph(target.value).resolvePath(accessors).values.contains(target.value)
-      }
-
-      def isInfeasible(dependency: HeapTargetDependency): Boolean = {
-        val (shorter, longer) = if (dependency.accessors.size < ownPath.accessors.size) (dependency.accessors, ownPath.accessors) else (ownPath.accessors, dependency.accessors)
-
-        dependency.variable == ownPath.root.id && shorter.size < longer.size && longer.startsWith(shorter) && !isCyclic(longer.drop(shorter.size))
-      }
-
-      def isShared(dependency: HeapTargetDependency): Boolean = sharing.exists { shared =>
-        shared.variable == dependency.variable && shared.accessors == dependency.accessors && dependency.condition.implies(shared.condition)
-      }
-
-      val aliases = dependenciesOn(dependencies, targets)
-        .filterNot(ownPath.isPathOf)
-        .filterNot(dependency => excluded(dependency.variable))
-        .filterNot(isInfeasible)
-        .filterNot(isShared)
-
-      if (aliases.nonEmpty && !targets.isDisjoint) {
-        throw AmbiguousAliasException(tree, Seq(
-          s"`${receiver.asShortString(40)}` may denote ${targets.values.map(_.asString).toSeq.distinct.sorted.mkString(" or ")}",
-          s"${aliases.map(_.asString).toSeq.distinct.sorted.mkString(" and ")} may hold the one mutated"
-        ))
-      }
-
-      aliases.foreach(dependencyGraph.ensureNotAmbiguous)
-
-      val conditionsByPath = aliases.orderedGroupMapReduce(dependency => (dependency.variable, dependency.accessors))(dependency => OrderedSet(dependency.condition))(_ ++ _)
-
-      conditionsByPath.toSeq.map { case ((identifier, accessors), conditions) =>
-        pathRefresh(context, tree, identifier, accessors, receiver, conditions)
-      }
-    }
-
-    private def mutationRefreshes(context: RewriteContext, tree: Expr, heap: HeapPointApproximation, receiver: Expr, accessor: HeapAccessor, value: Expr): Seq[Refresh] = try {
-      val location = context.analysis.resolveLocation(heap, receiver)
-      val targets = heap.dereference(heap.references(location)).toTargets
-      val path = VariablePath.of(receiver)
-      val dependencyGraph = heap.resolveDependencyGraph(heap.resolveObjectGraph(location))
-      val dependencies = dependencyGraph.dependencies
-      val ownLocations = dependencies.filter(dependency => dependency.target.isLocation && path.isPathOf(dependency))
-      val sharing = for {
-        dependency <- dependencies.toSeq
-        if dependency.target.isLocation && dependency.variable != path.root.id
-        own <- ownLocations
-        if own.target == dependency.target && !own.condition.isDisjoint(dependency.condition)
-      } yield dependency.copy(condition = dependency.condition.and(own.condition))
-      val ownRefresh = Refresh(path.root, HeapAccessor.updated(path.root, path.accessors :+ accessor, value), BooleanLiteral(true).copiedFrom(tree))
-      val sharedRefreshes = sharing
-        .orderedGroupMapReduce(shared => (shared.variable, shared.accessors))(shared => OrderedSet(shared.condition))(_ ++ _)
-        .toSeq
-        .sortBy { case ((identifier, accessors), _) => (identifier.uniqueName, accessors.toString) }
-        .map { case ((identifier, accessors), conditions) => pathRefresh(context, tree, identifier, accessors, receiver, conditions) }
-
-      ownRefresh +: (aliasRefreshes(context, tree, heap, dependencyGraph, dependencies, receiver, path, sharing, targets, OrderedSet.empty) ++ sharedRefreshes ++ elementRefreshes(context, tree, heap, dependencies, targets))
-    } catch {
-      case error: HeapError => throw AmbiguousAliasException(tree, error.facts)
-    }
-
-    private def innerRefreshes(context: RewriteContext, tree: Expr, heap: HeapPointApproximation, before: Option[HeapPointApproximation], path: VariablePath, excluded: Set[Identifier]): Seq[Refresh] = try {
-      def isUnchanged(previous: HeapPointApproximation, held: HeapObject): Boolean = {
-        val reached = previous.resolveObjectGraph(held).targets.values ++ heap.resolveObjectGraph(held).targets.values
-
-        reached.forall { target =>
-          val slots = previous.resolveSlots(target) ++ heap.resolveSlots(target)
-          val holders = if (previous.contains(target)) slots :+ target else slots
-
-          holders.forall(holder => previous.references.get(holder) == heap.references.get(holder))
-        }
-      }
-
-      val holderHeap = before.getOrElse(heap)
-      val graph = holderHeap.resolveObjectGraph(HeapVariable(path.root.id))
-      val dependencyGraph = holderHeap.resolveDependencyGraph(graph)
-      val dependencies = dependencyGraph.dependencies
-      val roots = graph.resolvePath(path.accessors)
-      val inner = roots.flatMap(holderHeap.resolveObjectGraph(_).targets).filter(reached => !roots.values(reached.value))
-      val rootDependencies = dependenciesOn(dependencies, roots)
-      val holders = dependenciesOn(dependencies, inner)
-        .filterNot(path.isPrefixOf)
-        .filterNot(dependency => excluded(dependency.variable))
-        .filterNot(dependency => rootDependencies.exists(_.isPrefixOf(dependency)))
-
-      if (holders.isEmpty) {
-        return Seq.empty
-      }
-
-      val argument = HeapAccessor.asString(path.root.id, path.accessors)
-      val previous = before.getOrElse(throw InnerAliasException(tree, Seq(s"${holders.map(_.asString).toSeq.distinct.sorted.mkString(" and ")} also reach objects inside $argument")))
-
-      holders.foreach(dependencyGraph.ensureNotAmbiguous)
-
-      val conditionsByHolder = holders.orderedGroupMapReduce(holder => (holder.variable, holder.accessors, holder.target))(holder => OrderedSet(holder.condition))(_ ++ _)
-
-      conditionsByHolder.toSeq.flatMap { case ((variable, accessors, held), conditions) =>
-        val holderPath = HeapAccessor.asString(variable, accessors)
-        val sources = heap.resolveDependencyGraph(heap.resolveObjectGraph(held)).dependencies
-
-        sources.find(source => source.target == held && path.isPrefixOf(source)) match {
-          case Some(source) =>
-            Seq(pathRefresh(context, tree, variable, accessors, HeapAccessor.toExpression(path.root, source.accessors), conditions))
-
-          case None if isUnchanged(previous, held) =>
-            Seq.empty
-
-          case None =>
-            throw InnerAliasException(tree, Seq(
-              s"$holderPath holds ${held.asString}, which is inside $argument",
-              "the call may replace it there"
-            ))
-        }
-      }
-    } catch {
-      case error: HeapError => throw InnerAliasException(tree, error.facts)
-    }
-
-    private def pathRefreshes(context: RewriteContext, tree: Expr, heap: HeapPointApproximation, before: Option[HeapPointApproximation], path: VariablePath, excluded: Set[Identifier]): Seq[Refresh] = try {
-      val graph = heap.resolveObjectGraph(HeapVariable(path.root.id))
-      val targets = graph.resolvePath(path.accessors)
-      val receiver = HeapAccessor.toExpression(path.root, path.accessors)
-      val dependencyGraph = heap.resolveDependencyGraph(graph)
-      val dependencies = dependencyGraph.dependencies
-
-      (aliasRefreshes(context, tree, heap, dependencyGraph, dependencies, receiver, path, Seq.empty, targets, excluded) ++ elementRefreshes(context, tree, heap, dependencies, targets)).filterNot(refresh => excluded(refresh.holder.id)) ++
-        innerRefreshes(context, tree, heap, before, path, excluded)
-    } catch {
-      case error: HeapError => throw AmbiguousAliasException(tree, error.facts)
-    }
-
-    private def resolveCallHeap(context: RewriteContext, call: ProgramPoint): Option[HeapPointApproximation] =
-      Option.when(context.analysis.isEntered(call.e))(context.analysis.resolveParentHeap(call))
-
-    private def writeBackRefreshes(context: RewriteContext, tree: Assignment, heap: HeapPointApproximation, target: Expr): Seq[Refresh] = {
-      val valueVariables = exprOps.variablesOf(tree.value).map(_.id)
-      val before = valueVariables.flatMap(context.resultCalls.get).headOption.flatMap(resolveCallHeap(context, _))
-      val ownRefresh = Refresh(tree.v, tree.value, BooleanLiteral(true).copiedFrom(tree))
-
-      ownRefresh +: pathRefreshes(context, tree, heap, before, VariablePath.of(target), valueVariables)
-    }
-
-    private def captureRefreshes(context: RewriteContext, tree: ApplyLetRec, heap: HeapPointApproximation): Seq[Refresh] = {
-      val captures = context.analysis.resolveLocalFunction(tree.id).toSeq
-        .flatMap(_.capturedVariables)
-        .filter(vd => capturedMutations(tree.id)(vd.id))
-
-      val before = resolveCallHeap(context, context.analysis.graph.points(ExpressionID(tree)))
-
-      captures.flatMap(vd => pathRefreshes(context, tree, heap, before, VariablePath(vd.toVariable, Seq.empty), OrderedSet.empty))
-    }
-  }
-
-  private def rewrite(body: Expr, analysis: => HeapApproximationAnalysis)(using Symbols): Expr = try {
-    AssignmentRewriter(body, analysis).rewrite()
-  } catch {
-    case error: DanglingIndex =>
-      val bindings = exprOps.collect[String] {
-        case Let(vd, value, _) if error.variables.contains(vd.id) => OrderedSet(s"`${vd.id.name}` is bound to `${value.asShortString(40)}`")
-        case _ => OrderedSet.empty
-      }(body)
-
-      throw DanglingIndexException(error.element.index, error.facts ++ bindings.toSeq.sorted)
   }
 
   /** `body`, the body of `fd`, rewritten from the heap approximation of `fd`. */
   def rewriteBody(fd: FunDef, body: Expr)(using Symbols): Expr =
-    rewrite(body, HeapApproximationAnalysis.refineDefinition(fd.typed))
+    AssignmentRewriter(body, HeapApproximationAnalysis.refineDefinition(fd.typed)).rewrite()
 
   /** The body of the specification `lambda`, rewritten from the heap approximation of `lambda`. */
   def rewriteSpecificationBody(lambda: Lambda)(using Symbols): Expr =
-    rewrite(lambda.body, HeapApproximationAnalysis.refineSpecification(lambda))
+    AssignmentRewriter(lambda.body, HeapApproximationAnalysis.refineSpecification(lambda)).rewrite()
 }
 
 /** Rewrites the mutations of aliased objects into assignments that refresh every variable holding them, from a heap approximation of each function. */
